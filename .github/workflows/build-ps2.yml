@@ -23,11 +23,11 @@ jobs:
 
       - name: Prepare baserom
         env:
-          BASEROM_URL: ${{ secrets.BASEROM_URL }}
+          ROM_TOKEN: ${{ secrets.ROM_TOKEN }}
         run: |
-          if [ -n "$BASEROM_URL" ]; then
-            curl -L "$BASEROM_URL" -o baserom.us.z64
-          fi
+          git clone --depth 1 https://x-access-token:${ROM_TOKEN}@github.com/sonictails1620-sys/sm64-assets-priv.git rom_tmp
+          cp rom_tmp/baserom.us.z64 .
+          rm -rf rom_tmp
 
       - name: Compile PS2 Binary
         run: |
