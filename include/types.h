@@ -1,3 +1,4 @@
+typedef unsigned char Color[3];
 #define MAX_PLAYERS 4
 #include <stdbool.h>
 #ifndef TYPES_H
