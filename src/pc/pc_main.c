@@ -166,13 +166,13 @@ static void init_drivers() {
     // But also require to load manually the memcard driver, as maybe the game is running on a different unit
     // and we're using the memory card to save/load game data
     init_memcard_driver(true);
-    ps2ipInit();
+    ps2ipInit(NULL, NULL, NULL);
     ps2_memcard_init();
 }
 
 static void deinit_drivers() {
     deinit_memcard_driver(true);
-    ps2ipInit();
+    ps2ipDeinit();
     deinit_only_boot_ps2_filesystem_driver();
 }
 #endif
