@@ -29,6 +29,7 @@ jobs:
 
       - name: Compile PS2 Binary
         run: |
+          make -C tools CXXFLAGS="-std=gnu++98" -j$(nproc)
           make TARGET_PS2=1 -j$(nproc)
 
       - name: Build PS2 ISO (No ELF)
