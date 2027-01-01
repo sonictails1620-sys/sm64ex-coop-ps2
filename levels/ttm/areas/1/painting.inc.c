@@ -545,7 +545,7 @@ static const Gfx ttm_seg7_painting_dl_07012E98[] = {
 };
 
 // 0x07012EF8 - 0x07012F78
-static const u8 *const ttm_seg7_painting_textures_07012EF8[] = {
+ALIGNED8 const Texture *const ttm_seg7_painting_textures_07012EF8[] = {
     ttm_seg7_texture_07004000, ttm_seg7_texture_07003000,
 };
 
@@ -574,4 +574,5 @@ struct Painting ttm_slide_painting = {
     /* Alpha */ 0xFF,
     /* Mario Below */  0x00, 0x00, 0x00, /* Whether or not Mario is below the painting */
     /* Size */  460.8f,
+    /* Ripples */ { 0 },
 };
