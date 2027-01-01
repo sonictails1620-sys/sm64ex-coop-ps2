@@ -1,0 +1,38 @@
+name: Build sm64ex-coop PS2
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: ps2dev/ps2dev:latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          apk add --no-cache python3 make git gcc musl-dev curl
+
+      - name: Prepare baserom
+        env:
+          BASEROM_URL: ${{ secrets.BASEROM_URL }}
+        run: |
+          if [ -n "$BASEROM_URL" ]; then
+            curl -L "$BASEROM_URL" -o baserom.us.z64
+          fi
+
+      - name: Compile PS2 ELF
+        run: |
+          make TARGET_PS2=1 -j$(nproc)
+
+      - name: Upload PS2 ELF Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sm64ex-coop-ps2
+          path: build/us_ps2/sm64.us.f3dex2e.elf
