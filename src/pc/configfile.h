@@ -1,3 +1,4 @@
+#define configFullscreen configWindow.fullscreen
 #ifndef WAPI_WIN_CENTERPOS
 #define WAPI_WIN_CENTERPOS 0
 #endif
