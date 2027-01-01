@@ -1,3 +1,5 @@
+#include "game/game_init.h"
+#include "engine/math_util.h"
 #include <string.h>
 #include "local_coop_ps2.h"
 #include "network.h"
