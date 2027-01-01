@@ -2,7 +2,8 @@
 #define SOCKET_LINUX_H
 
 #ifdef TARGET_PS2
-#include <ps2net.h>
+#include <ps2ip.h>
+#include <netman.h>
 #include <tcpip.h>
 #include <ps2lipc.h>
 #include <psxio_rpc.h>
