@@ -47,19 +47,19 @@ static void set_keyboard_mapping(int index, int mask, int scancode) {
 static void keyboard_init(void) {
     int i = 0;
 
-    set_keyboard_mapping(i++, 0x80000,      configKeyStickUp);
-    set_keyboard_mapping(i++, 0x10000,      configKeyStickLeft);
-    set_keyboard_mapping(i++, 0x40000,      configKeyStickDown);
-    set_keyboard_mapping(i++, 0x20000,      configKeyStickRight);
-    set_keyboard_mapping(i++, A_BUTTON,     configKeyA);
-    set_keyboard_mapping(i++, B_BUTTON,     configKeyB);
-    set_keyboard_mapping(i++, Z_TRIG,       configKeyZ);
-    set_keyboard_mapping(i++, U_CBUTTONS,   configKeyCUp);
-    set_keyboard_mapping(i++, L_CBUTTONS,   configKeyCLeft);
-    set_keyboard_mapping(i++, D_CBUTTONS,   configKeyCDown);
-    set_keyboard_mapping(i++, R_CBUTTONS,   configKeyCRight);
-    set_keyboard_mapping(i++, R_TRIG,       configKeyR);
-    set_keyboard_mapping(i++, START_BUTTON, configKeyStart);
+    set_keyboard_mapping(i++, 0x80000,      configKeyStickUp[0]);
+    set_keyboard_mapping(i++, 0x10000,      configKeyStickLeft[0]);
+    set_keyboard_mapping(i++, 0x40000,      configKeyStickDown[0]);
+    set_keyboard_mapping(i++, 0x20000,      configKeyStickRight[0]);
+    set_keyboard_mapping(i++, A_BUTTON,     configKeyA[0]);
+    set_keyboard_mapping(i++, B_BUTTON,     configKeyB[0]);
+    set_keyboard_mapping(i++, Z_TRIG,       configKeyZ[0]);
+    set_keyboard_mapping(i++, U_CBUTTONS,   configKeyCUp[0]);
+    set_keyboard_mapping(i++, L_CBUTTONS,   configKeyCLeft[0]);
+    set_keyboard_mapping(i++, D_CBUTTONS,   configKeyCDown[0]);
+    set_keyboard_mapping(i++, R_CBUTTONS,   configKeyCRight[0]);
+    set_keyboard_mapping(i++, R_TRIG,       configKeyR[0]);
+    set_keyboard_mapping(i++, START_BUTTON, configKeyStart[0]);
 
 #ifdef TARGET_WEB
     controller_emscripten_keyboard_init();
