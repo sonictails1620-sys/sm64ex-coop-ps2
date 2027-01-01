@@ -4,6 +4,14 @@
 
 #ifdef TARGET_PS2
 #include <ps2ip.h>
+#undef write
+#undef read
+#undef close
+#undef connect
+#undef bind
+#undef send
+#undef recv
+#undef select
 #include <netman.h>
 #include <tcpip.h>
 #include <unistd.h>
