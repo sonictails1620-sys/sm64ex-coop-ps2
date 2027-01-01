@@ -1,3 +1,4 @@
+#define CAMERA_MODE_NEWCAM 0x10
 #ifndef CAMERA_H
 #define CAMERA_H
 

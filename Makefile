@@ -872,3 +872,5 @@ MAKEFLAGS += --no-builtin-rules
 -include $(DEP_FILES)
 
 print-% : ; $(info $* is a $(flavor $*) variable set to [$($*)]) @true
+
+$(BUILD_DIR)/src/game/characters.o: $(SOUND_SAMPLE_TABLES)
