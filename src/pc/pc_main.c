@@ -45,7 +45,8 @@
 # include <loadfile.h>
 # include <sbv_patches.h>
 # include <ps2_filesystem_driver.h>
-# include <ps2_net_driver.h>
+#include <ps2ip.h>
+#include <netman.h>
 # include "ps2_memcard.h"
 #endif
 
