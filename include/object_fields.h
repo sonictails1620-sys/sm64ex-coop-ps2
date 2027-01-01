@@ -25,17 +25,6 @@
 #define OBJECT_FIELD_S32(index)           rawData.asS32[index]
 #define OBJECT_FIELD_S16(index, subIndex) rawData.asS16[index][subIndex]
 #define OBJECT_FIELD_F32(index)           rawData.asF32[index]
-#if !IS_64_BIT
-#define OBJECT_FIELD_S16P(index)          rawData.asS16P[index]
-#define OBJECT_FIELD_S32P(index)          rawData.asS32P[index]
-#define OBJECT_FIELD_ANIMS(index)         rawData.asAnims[index]
-#define OBJECT_FIELD_WAYPOINT(index)      rawData.asWaypoint[index]
-#define OBJECT_FIELD_CHAIN_SEGMENT(index) rawData.asChainSegment[index]
-#define OBJECT_FIELD_OBJ(index)           rawData.asObject[index]
-#define OBJECT_FIELD_SURFACE(index)       rawData.asSurface[index]
-#define OBJECT_FIELD_VPTR(index)          rawData.asVoidPtr[index]
-#define OBJECT_FIELD_CVPTR(index)         rawData.asConstVoidPtr[index]
-#else
 #define OBJECT_FIELD_S16P(index)          ptrData.asS16P[index]
 #define OBJECT_FIELD_S32P(index)          ptrData.asS32P[index]
 #define OBJECT_FIELD_ANIMS(index)         ptrData.asAnims[index]
@@ -46,7 +35,6 @@
 #define OBJECT_FIELD_VPTR(index)          ptrData.asVoidPtr[index]
 #define OBJECT_FIELD_CVPTR(index)         ptrData.asConstVoidPtr[index]
 #endif
-#endif
 
 // 0x088 (0x00), the first field, is object-specific and defined below the common fields.
 /* Common fields */
@@ -54,7 +42,7 @@
 #define /*0x090*/ oDialogResponse             OBJECT_FIELD_S16(0x02, 0)
 #define /*0x092*/ oDialogState                OBJECT_FIELD_S16(0x02, 1)
 #define /*0x094*/ oUnk94                      OBJECT_FIELD_U32(0x03)
-// 0x98 unused/removed.
+#define /*0x098*/ oSyncID                     OBJECT_FIELD_U32(0x04)
 #define /*0x09C*/ oIntangibleTimer            OBJECT_FIELD_S32(0x05)
 #define /*0x0A0*/ O_POS_INDEX                 0x06
 #define /*0x0A0*/ oPosX                       OBJECT_FIELD_F32(O_POS_INDEX + 0)
@@ -125,7 +113,7 @@
 #define /*0x198*/ oNumLootCoins               OBJECT_FIELD_S32(0x44)
 #define /*0x19C*/ oDrawingDistance            OBJECT_FIELD_F32(0x45)
 #define /*0x1A0*/ oRoom                       OBJECT_FIELD_S32(0x46)
-// 0x1A4 is unused, possibly related to 0x1A8 in removed macro purposes.
+#define /*0x1A4*/ oSyncDeath                  OBJECT_FIELD_U32(0x47)
 #define /*0x1A8*/ oUnk1A8                     OBJECT_FIELD_U32(0x48)
 // 0x1AC-0x1B2 (0x48-0x4A) are object specific and defined below the common fields.
 #define /*0x1B4*/ oWallAngle                  OBJECT_FIELD_S32(0x4B)
@@ -167,6 +155,7 @@
 
 /* 1-Up Hidden */
 #define /*0x0F4*/ o1UpHiddenUnkF4 OBJECT_FIELD_S32(0x1B)
+#define /*0x0F8*/ o1UpForceSpawn  OBJECT_FIELD_S32(0x1C)
 
 /* Activated Back and Forth Platform */
 #define /*0x0F4*/ oActivatedBackAndForthPlatformMaxOffset    OBJECT_FIELD_F32(0x1B)
@@ -190,10 +179,10 @@
 #define /*0x100*/ oArrowLiftUnk100             OBJECT_FIELD_S32(0x1E)
 
 /* Back-and-Forth Platform */
-#define /*0x0F4*/ oBackAndForthPlatformUnkF4  OBJECT_FIELD_F32(0x1B)
-#define /*0x0F8*/ oBackAndForthPlatformUnkF8  OBJECT_FIELD_F32(0x1C)
-#define /*0x0FC*/ oBackAndForthPlatformUnkFC  OBJECT_FIELD_F32(0x1D)
-#define /*0x100*/ oBackAndForthPlatformUnk100 OBJECT_FIELD_F32(0x1E)
+#define /*0x0F4*/ oBackAndForthPlatformDirection  OBJECT_FIELD_F32(0x1B)
+#define /*0x0F8*/ oBackAndForthPlatformPathLength OBJECT_FIELD_F32(0x1C)
+#define /*0x0FC*/ oBackAndForthPlatformDistance   OBJECT_FIELD_F32(0x1D)
+#define /*0x100*/ oBackAndForthPlatformVel        OBJECT_FIELD_F32(0x1E)
 
 /* Bird */
 #define /*0x0F4*/ oBirdSpeed       OBJECT_FIELD_F32(0x1B)
@@ -327,12 +316,13 @@
 #define /*0x0F8*/ oBulletBillInitialMoveYaw OBJECT_FIELD_S32(0x1C)
 
 /* Bully (all variants) */
-#define /*0x0F4*/ oBullySubtype                   OBJECT_FIELD_S32(0x1B)
-#define /*0x0F8*/ oBullyPrevX                     OBJECT_FIELD_F32(0x1C)
-#define /*0x0FC*/ oBullyPrevY                     OBJECT_FIELD_F32(0x1D)
-#define /*0x100*/ oBullyPrevZ                     OBJECT_FIELD_F32(0x1E)
-#define /*0x104*/ oBullyKBTimerAndMinionKOCounter OBJECT_FIELD_S32(0x1F)
-#define /*0x108*/ oBullyMarioCollisionAngle       OBJECT_FIELD_S32(0x20)
+#define /*0x0F4*/ oBullySubtype                      OBJECT_FIELD_S32(0x1B)
+#define /*0x0F8*/ oBullyPrevX                        OBJECT_FIELD_F32(0x1C)
+#define /*0x0FC*/ oBullyPrevY                        OBJECT_FIELD_F32(0x1D)
+#define /*0x100*/ oBullyPrevZ                        OBJECT_FIELD_F32(0x1E)
+#define /*0x104*/ oBullyKBTimerAndMinionKOCounter    OBJECT_FIELD_S32(0x1F)
+#define /*0x108*/ oBullyMarioCollisionAngle          OBJECT_FIELD_S32(0x20)
+#define /*0x10C*/ oBullyLastNetworkPlayerIndex       OBJECT_FIELD_S16(0x21, 0)
 
 /* Butterfly */
 #define /*0x0F4*/ oButterflyYPhase OBJECT_FIELD_S32(0x1B)
@@ -349,9 +339,10 @@
 #define /*0x1AC*/ oTripletButterflyScalePhase        OBJECT_FIELD_S32(0x49)
 
 /* Cannon */
-#define /*0x0F4*/ oCannonUnkF4  OBJECT_FIELD_S32(0x1B)
-#define /*0x0F8*/ oCannonUnkF8  OBJECT_FIELD_S32(0x1C)
-#define /*0x10C*/ oCannonUnk10C OBJECT_FIELD_S32(0x21)
+#define /*0x0F4*/ oCannonUnkF4       OBJECT_FIELD_S32(0x1B)
+#define /*0x0F8*/ oCannonUnkF8       OBJECT_FIELD_S32(0x1C)
+#define /*0x10C*/ oCannonUnk10C      OBJECT_FIELD_S32(0x21)
+#define /*0x110*/ oCannonPlayerIndex OBJECT_FIELD_S32(0x22)
 
 /* Cap */
 #define /*0x0F4*/ oCapUnkF4 OBJECT_FIELD_S32(0x1B)
@@ -456,6 +447,7 @@
 #define /*0x0F4*/ oExclamationBoxUnkF4 OBJECT_FIELD_F32(0x1B) // scale?
 #define /*0x0F8*/ oExclamationBoxUnkF8 OBJECT_FIELD_F32(0x1C) // scale?
 #define /*0x0FC*/ oExclamationBoxUnkFC OBJECT_FIELD_S32(0x1D) // angle?
+#define /*0x100*/ oExclamationBoxForce OBJECT_FIELD_S32(0x49) // angle?
 
 /* Eyerok Boss */
 #define /*0x0F8*/ oEyerokBossNumHands   OBJECT_FIELD_S32(0x1C)
@@ -472,12 +464,14 @@
 #define /*0x0F8*/ oEyerokReceivedAttack  OBJECT_FIELD_S32(0x1C)
 #define /*0x0FC*/ oEyerokHandUnkFC       OBJECT_FIELD_S32(0x1D)
 #define /*0x100*/ oEyerokHandUnk100      OBJECT_FIELD_S32(0x1E)
+#define /*0x100*/ oEyerokHandDead        OBJECT_FIELD_S32(0x1F)
 
 /* Falling Pillar */
 #define /*0x0F4*/ oFallingPillarPitchAcceleration OBJECT_FIELD_F32(0x1B)
 
 /* Fire Spitter */
-#define /*0x0F4*/ oFireSpitterScaleVel OBJECT_FIELD_F32(0x1B)
+#define /*0x0F4*/ oFireSpitterScaleVel   OBJECT_FIELD_F32(0x1B)
+#define /*0x0F8*/ oFireSpitterLastWaterY OBJECT_FIELD_F32(0x1C)
 
 /* Blue Fish */
 #define /*0x0F4*/ oBlueFishRandomVel   OBJECT_FIELD_F32(0x1B)
@@ -485,30 +479,30 @@
 #define /*0x100*/ oBlueFishRandomAngle OBJECT_FIELD_F32(0x1E)
 
 /* Fish Group */
-#define /*0x0F4*/ oFishWaterLevel      OBJECT_FIELD_F32(0x1B)
-#define /*0x0F8*/ oFishPosY            OBJECT_FIELD_F32(0x1C)
-#define /*0x0FC*/ oFishRandomOffset    OBJECT_FIELD_F32(0x1D)
-#define /*0x100*/ oFishRandomSpeed     OBJECT_FIELD_S32(0x1E)
-#define /*0x104*/ oFishRespawnDistance OBJECT_FIELD_F32(0x1F)
-#define /*0x108*/ oFishRandomVel       OBJECT_FIELD_F32(0x20)
-#define /*0x10C*/ oFishDepthDistance   OBJECT_FIELD_F32(0x21)
-#define /*0x110*/ oFishActiveDistance  OBJECT_FIELD_F32(0x22)
+#define /*0x0F4*/ oFishWaterLevel     OBJECT_FIELD_F32(0x1B)
+#define /*0x0F8*/ oFishGoalY          OBJECT_FIELD_F32(0x1C)
+#define /*0x0FC*/ oFishHeightOffset   OBJECT_FIELD_F32(0x1D)
+#define /*0x100*/ oFishYawVel         OBJECT_FIELD_S32(0x1E)
+#define /*0x104*/ oFishRoamDistance   OBJECT_FIELD_F32(0x1F)
+#define /*0x108*/ oFishGoalVel        OBJECT_FIELD_F32(0x20)
+#define /*0x10C*/ oFishDepthDistance  OBJECT_FIELD_F32(0x21)
+#define /*0x110*/ oFishActiveDistance OBJECT_FIELD_F32(0x22)
 
 /* Flame */
-#define /*0x0F4*/ oFlameUnkF4  OBJECT_FIELD_F32(0x1B)
-#define /*0x0F8*/ oFlameUnkF8  OBJECT_FIELD_S32(0x1C)
-#define /*0x0FC*/ oFlameUnkFC  OBJECT_FIELD_F32(0x1D)
-#define /*0x100*/ oFlameUnk100 OBJECT_FIELD_OBJ(0x1E)
+#define /*0x0F4*/ oFlameScale            OBJECT_FIELD_F32(0x1B)
+#define /*0x0F8*/ oFlameSpeedTimerOffset OBJECT_FIELD_S32(0x1C)
+#define /*0x0FC*/ oFlameUnkFC            OBJECT_FIELD_F32(0x1D)
+#define /*0x100*/ oFlameBowser           OBJECT_FIELD_OBJ(0x1E)
 
 /* Blue Flame */
-#define /*0x0F8*/ oBlueFlameUnkF8 OBJECT_FIELD_F32(0x1C)
+#define /*0x0F8*/ oBlueFlameNextScale OBJECT_FIELD_F32(0x1C)
 
 /* Small Piranha Flame */
-#define /*0x0F4*/ oSmallPiranhaFlameUnkF4  OBJECT_FIELD_F32(0x1B)
-#define /*0x0F8*/ oSmallPiranhaFlameUnkF8  OBJECT_FIELD_F32(0x1C)
-#define /*0x0FC*/ oSmallPiranhaFlameUnkFC  OBJECT_FIELD_S32(0x1D)
-#define /*0x100*/ oSmallPiranhaFlameUnk100 OBJECT_FIELD_S32(0x1E)
-#define /*0x104*/ oSmallPiranhaFlameUnk104 OBJECT_FIELD_F32(0x1F)
+#define /*0x0F4*/ oSmallPiranhaFlameStartSpeed     OBJECT_FIELD_F32(0x1B)
+#define /*0x0F8*/ oSmallPiranhaFlameEndSpeed       OBJECT_FIELD_F32(0x1C)
+#define /*0x0FC*/ oSmallPiranhaFlameModel          OBJECT_FIELD_S32(0x1D)
+#define /*0x100*/ oSmallPiranhaFlameNextFlameTimer OBJECT_FIELD_S32(0x1E)
+#define /*0x104*/ oSmallPiranhaFlameSpeed          OBJECT_FIELD_F32(0x1F)
 
 /* Moving Flame */
 #define /*0x0F4*/ oMovingFlameTimer OBJECT_FIELD_S32(0x1B)
@@ -556,6 +550,7 @@
 #define /*0x104*/ oGoombaBlinkTimer          OBJECT_FIELD_S32(0x1F)
 #define /*0x108*/ oGoombaTurningAwayFromWall OBJECT_FIELD_S32(0x20)
 #define /*0x10C*/ oGoombaRelativeSpeed       OBJECT_FIELD_F32(0x21)
+#define /*0x110*/ oGoombaJumpCooldown        OBJECT_FIELD_U32(0x22)
 
 /* Haunted Chair */
 #define /*0x0F4*/ oHauntedChairUnkF4  OBJECT_FIELD_S32(0x1B)
@@ -668,11 +663,11 @@
 #define /*0x104*/ oMenuButtonOrigPosZ    OBJECT_FIELD_F32(0x1F)
 #define /*0x108*/ oMenuButtonScale       OBJECT_FIELD_F32(0x20)
 #define /*0x10C*/ oMenuButtonActionPhase OBJECT_FIELD_S32(0x21)
+#define /*0x110*/ oMenuButtonIsCustom    OBJECT_FIELD_S32(0x22)
 
 /* Manta Ray */
-#define /*0x0F4*/ oMantaUnkF4  OBJECT_FIELD_S32(0x1B)
-#define /*0x0F8*/ oMantaUnkF8  OBJECT_FIELD_S32(0x1C)
-#define /*0x1AC*/ oMantaUnk1AC OBJECT_FIELD_S32(0x49)
+#define /*0x0F4*/ oMantaTargetPitch OBJECT_FIELD_S32(0x1B)
+#define /*0x0F8*/ oMantaTargetYaw   OBJECT_FIELD_S32(0x1C)
 
 /* Merry-Go-Round */
 #define /*0x088*/ oMerryGoRoundStopped         OBJECT_FIELD_S32(0x00)
@@ -695,6 +690,9 @@
 /* Monty Mole */
 #define /*0x0F4*/ oMontyMoleCurrentHole           OBJECT_FIELD_OBJ(0x1B)
 #define /*0x0F8*/ oMontyMoleHeightRelativeToFloor OBJECT_FIELD_F32(0x1C)
+#define /*0x0FC*/ oMontyMoleHoleX                 OBJECT_FIELD_F32(0x1D)
+#define /*0x100*/ oMontyMoleHoleY                 OBJECT_FIELD_F32(0x1E)
+#define /*0x104*/ oMontyMoleHoleZ                 OBJECT_FIELD_F32(0x1F)
 
 /* Monty Mole Hole */
 #define /*0x0F4*/ oMontyMoleHoleCooldown OBJECT_FIELD_S32(0x1B)
@@ -858,6 +856,7 @@
 #define /*0x0F8*/ oSkeeterUnkF8       OBJECT_FIELD_S32(0x1C)
 #define /*0x0FC*/ oSkeeterUnkFC       OBJECT_FIELD_F32(0x1D)
 #define /*0x100*/ oSkeeterWaitTime    OBJECT_FIELD_S32(0x1E)
+#define /*0x0F8*/ oSkeeterLastWaterY  OBJECT_FIELD_F32(0x1F)
 #define /*0x1AC*/ oSkeeterUnk1AC      OBJECT_FIELD_S16(0x49, 0)
 
 /* Jrb Sliding Box */
@@ -912,12 +911,14 @@
 #define /*0x0F4*/ oSoundEffectUnkF4 OBJECT_FIELD_S32(0x1B)
 
 /* Star Spawn */
-#define /*0x0F4*/ oStarSpawnDisFromHome OBJECT_FIELD_F32(0x1B)
-#define /*0x0FC*/ oStarSpawnUnkFC       OBJECT_FIELD_F32(0x1D)
+#define /*0x0F4*/ oStarSpawnDisFromHome      OBJECT_FIELD_F32(0x1B)
+#define /*0x0F8*/ oStarSpawnUnkFC            OBJECT_FIELD_F32(0x1D)
+#define /*0x0FC*/ oStarSpawnExtCutsceneFlags OBJECT_FIELD_S16(0x1E, 0)
 
 /* Hidden Star */
 // Secrets/Red Coins
-#define /*0x0F4*/ oHiddenStarTriggerCounter OBJECT_FIELD_S32(0x1B)
+#define /*0x0F4*/ oHiddenStarTriggerCounter       OBJECT_FIELD_S32(0x1B)
+#define /*0x0F8*/ oHiddenStarLastInteractedObject OBJECT_FIELD_VPTR(0x1D)
 
 // Overall very difficult to determine usage, mostly stubbed code.
 /* Sparkle Spawn Star */
@@ -959,7 +960,7 @@
 #define /*0x10C*/ oTiltingPyramidMarioOnPlatform OBJECT_FIELD_S32(0x21)
 
 /* Toad Message */
-#define /*0x108*/ oToadMessageDialogId      OBJECT_FIELD_U32(0x20)
+#define /*0x108*/ oToadMessageDialogId       OBJECT_FIELD_U32(0x20)
 #define /*0x10C*/ oToadMessageRecentlyTalked OBJECT_FIELD_S32(0x21)
 #define /*0x110*/ oToadMessageState          OBJECT_FIELD_S32(0x22)
 
@@ -1026,9 +1027,11 @@
 #define /*0x110*/ oBetaTrampolineMarioOnTrampoline OBJECT_FIELD_S32(0x22)
 
 /* Treasure Chest */
-#define /*0x0F4*/ oTreasureChestUnkF4 OBJECT_FIELD_S32(0x1B)
-#define /*0x0F8*/ oTreasureChestUnkF8 OBJECT_FIELD_S32(0x1C)
-#define /*0x0FC*/ oTreasureChestUnkFC OBJECT_FIELD_S32(0x1D)
+#define /*0x0F4*/ oTreasureChestCurrentAnswer                OBJECT_FIELD_S32(0x1B)
+#define /*0x0F8*/ oTreasureChestIsLastInteractionIncorrect   OBJECT_FIELD_S32(0x1C)
+#define /*0x0FC*/ oTreasureChestIsAboveWater                 OBJECT_FIELD_S32(0x1D)
+#define /*0x100*/ oTreasureChestSound                        OBJECT_FIELD_S32(0x1E)
+#define /*0x104*/ oTreasureChestLastNetworkPlayerIndex       OBJECT_FIELD_S16(0x21, 0)
 
 /* Tree Snow Or Leaf */
 #define /*0x0F4*/ oTreeSnowOrLeafUnkF4 OBJECT_FIELD_S32(0x1B)
@@ -1050,7 +1053,7 @@
 #define /*0x1AC*/ oUkikiTextState      OBJECT_FIELD_S16(0x49, 0)
 #define /*0x1AE*/ oUkikiTextboxTimer   OBJECT_FIELD_S16(0x49, 1)
 #define /*0x1B0*/ oUkikiCageSpinTimer  OBJECT_FIELD_S16(0x4A, 0)
-#define /*0x1B2*/ oUkikiHasHat         OBJECT_FIELD_S16(0x4A, 1)
+#define /*0x1B2*/ oUkikiHasCap         OBJECT_FIELD_S16(0x4A, 1)
 
 /* Ukiki Cage*/
 #define /*0x088*/ oUkikiCageNextAction OBJECT_FIELD_S32(0x00)
@@ -1084,7 +1087,7 @@
 #define /*0x0F4*/ oCannonBarrelBubblesUnkF4 OBJECT_FIELD_F32(0x1B)
 
 /* Water Level Pillar */
-#define /*0x0F8*/ oWaterLevelPillarUnkF8 OBJECT_FIELD_S32(0x1C)
+#define /*0x0F8*/ oWaterLevelPillarDrained OBJECT_FIELD_S32(0x1C)
 
 /* Water Level Trigger */
 #define /*0x0F4*/ oWaterLevelTriggerUnkF4            OBJECT_FIELD_S32(0x1B)
@@ -1120,6 +1123,7 @@
 /* Whirlpool */
 #define /*0x0F4*/ oWhirlpoolInitFacePitch OBJECT_FIELD_S32(0x1B)
 #define /*0x0F8*/ oWhirlpoolInitFaceRoll  OBJECT_FIELD_S32(0x1C)
+#define /*0x0FC*/ oWhirlpoolTimeout       OBJECT_FIELD_S32(0x1D)
 
 /* White Puff Explode */
 #define /*0x0F4*/ oWhitePuffUnkF4 OBJECT_FIELD_F32(0x1B)
@@ -1157,5 +1161,8 @@
 #define /*0x0F4*/ oYoshiBlinkTimer OBJECT_FIELD_S32(0x1B)
 #define /*0x0FC*/ oYoshiChosenHome OBJECT_FIELD_S32(0x1D)
 #define /*0x100*/ oYoshiTargetYaw  OBJECT_FIELD_S32(0x1E)
+
+/* Breakable Wall */
+#define /*0x104*/ oBreakableWallForce OBJECT_FIELD_S32(0x1F)
 
 #endif // OBJECT_FIELDS_H

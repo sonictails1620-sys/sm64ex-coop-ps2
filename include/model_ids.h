@@ -24,7 +24,6 @@
 /* Global models that are loaded for every level */
 
 #define MODEL_MARIO                       0x01        // mario_geo
-#define MODEL_LUIGI                       0x02        // unused
 
 /* Various static level geometry, the geo layout differs but terrain object presets treat them the same.*/
 
@@ -385,7 +384,7 @@
 
 // group 9
 #define MODEL_BOO                         0x54        // boo_geo
-#define MODEL_BETA_BOO_KEY                   0x55        // small_key_geo
+#define MODEL_BETA_BOO_KEY                0x55        // small_key_geo
 #define MODEL_HAUNTED_CHAIR               0x56        // haunted_chair_geo
 #define MODEL_MAD_PIANO                   0x57        // mad_piano_geo
 #define MODEL_BOOKEND_PART                0x58        // bookend_part_geo
@@ -562,7 +561,7 @@
 #define MODEL_PEACH                       0xDE        // peach_geo
 #define MODEL_CHUCKYA                     0xDF        // chuckya_geo
 #define MODEL_WHITE_PUFF                  0xE0        // white_puff_geo
-#define MODEL_TRAJECTORY_MARKER_BALL          0xE1        // bowling_ball_track_geo - duplicate used in SSL Pyramid small sized and as a track ball
+#define MODEL_TRAJECTORY_MARKER_BALL      0xE1        // bowling_ball_track_geo - duplicate used in SSL Pyramid small sized and as a track ball
 
 // Menu Models (overwrites Level Geometry IDs)
 #define MODEL_MAIN_MENU_MARIO_SAVE_BUTTON         MODEL_LEVEL_GEOMETRY_03   // main_menu_geo_0001D0
@@ -585,5 +584,34 @@
 #define MODEL_THI_WARP_PIPE                       MODEL_LEVEL_GEOMETRY_16   // warp_pipe_geo
 #define MODEL_VCUTM_WARP_PIPE                     MODEL_LEVEL_GEOMETRY_16   // warp_pipe_geo
 #define MODEL_CASTLE_GROUNDS_WARP_PIPE            MODEL_LEVEL_GEOMETRY_16   // warp_pipe_geo
+
+/* Custom coop models */
+
+#define MODEL_BUBBLE_PLAYER               0xE2 // water_bomb_geo
+
+#define MODEL_LUIGI                       0xE3 // luigi_geo
+#define MODEL_LUIGIS_CAP                  0xE4 // luigis_cap_geo
+#define MODEL_LUIGIS_METAL_CAP            0xE5 // luigis_metal_cap_geo
+#define MODEL_LUIGIS_WING_CAP             0xE6 // luigis_wing_cap_geo
+#define MODEL_LUIGIS_WINGED_METAL_CAP     0xE7 // luigis_winged_metal_cap_geo
+
+#define MODEL_TOAD_PLAYER                 0xE8 // toad_player_geo
+#define MODEL_TOADS_CAP                   0xE9 // toads_cap_geo
+#define MODEL_TOADS_METAL_CAP             0xEA // toads_metal_cap_geo
+#define MODEL_TOADS_WING_CAP              0xEB // toads_wing_cap_geo
+
+#define MODEL_WALUIGI                     0xEC // waluigi_geo
+#define MODEL_WALUIGIS_CAP                0xED // waluigis_cap_geo
+#define MODEL_WALUIGIS_METAL_CAP          0xEE // waluigis_metal_cap_geo
+#define MODEL_WALUIGIS_WING_CAP           0xEF // waluigis_wing_cap_geo
+#define MODEL_WALUIGIS_WINGED_METAL_CAP   0xF0 // waluigis_winged_metal_cap_geo
+
+#define MODEL_WARIO                       0xF1 // wario_geo
+#define MODEL_WARIOS_CAP                  0xF2 // warios_cap_geo
+#define MODEL_WARIOS_METAL_CAP            0xF3 // warios_metal_cap_geo
+#define MODEL_WARIOS_WING_CAP             0xF4 // warios_wing_cap_geo
+#define MODEL_WARIOS_WINGED_METAL_CAP     0xF5 // warios_winged_metal_cap_geo
+
+#define MODEL_ERROR_MODEL                 0xF6 // error_model_geo
 
 #endif // MODEL_IDS_H

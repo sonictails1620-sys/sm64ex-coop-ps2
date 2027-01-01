@@ -34,7 +34,6 @@
 #define REGULAR_FACE 0x0002
 #define DIZZY_FACE 0x0003
 
-#ifdef NO_SEGMENTED_MEMORY
 #define EXECUTE(seg, script, scriptEnd, entry) \
     CMD_BBH(0x00, 0x10, 0x0000), \
     CMD_PTR(NULL), \
@@ -46,19 +45,6 @@
     CMD_PTR(NULL), \
     CMD_PTR(NULL), \
     CMD_PTR(entry)
-#else
-#define EXECUTE(seg, script, scriptEnd, entry) \
-    CMD_BBH(0x00, 0x10, seg), \
-    CMD_PTR(script), \
-    CMD_PTR(scriptEnd), \
-    CMD_PTR(entry)
-
-#define EXIT_AND_EXECUTE(seg, script, scriptEnd, entry) \
-    CMD_BBH(0x01, 0x10, seg), \
-    CMD_PTR(script), \
-    CMD_PTR(scriptEnd), \
-    CMD_PTR(entry)
-#endif
 
 #define EXIT() \
     CMD_BBH(0x02, 0x04, 0x0000)
@@ -105,7 +91,7 @@
 
 
 #define SKIP_IF(op, arg) \
-    CMD_BBBB(0x0E, 0x08, op, 0) \
+    CMD_BBBB(0x0E, 0x08, op, 0), \
     CMD_W(arg)
 
 #define SKIP() \
@@ -118,6 +104,7 @@
     CMD_BBH(0x11, 0x08, arg), \
     CMD_PTR(func)
 
+// Calls func in a loop until it returns nonzero
 #define CALL_LOOP(arg, func) \
     CMD_BBH(0x12, 0x08, arg), \
     CMD_PTR(func)
@@ -131,7 +118,6 @@
 #define POP_POOL() \
     CMD_BBH(0x15, 0x04, 0x0000)
 
-#ifdef NO_SEGMENTED_MEMORY
 #define FIXED_LOAD(loadAddr, romStart, romEnd) \
     CMD_BBH(0x16, 0x10, 0x0000), \
     CMD_PTR(NULL), \
@@ -147,38 +133,14 @@
     CMD_BBH(0x18, 0x0C, 0x0000), \
     CMD_PTR(NULL), \
     CMD_PTR(NULL)
-#else
-#define FIXED_LOAD(loadAddr, romStart, romEnd) \
-    CMD_BBH(0x16, 0x10, 0x0000), \
-    CMD_PTR(loadAddr), \
-    CMD_PTR(romStart), \
-    CMD_PTR(romEnd)
-
-#define LOAD_RAW(seg, romStart, romEnd) \
-    CMD_BBH(0x17, 0x0C, seg), \
-    CMD_PTR(romStart), \
-    CMD_PTR(romEnd)
-
-#define LOAD_MIO0(seg, romStart, romEnd) \
-    CMD_BBH(0x18, 0x0C, seg), \
-    CMD_PTR(romStart), \
-    CMD_PTR(romEnd)
-#endif
 
 #define LOAD_MARIO_HEAD(sethead) \
     CMD_BBH(0x19, 0x04, sethead)
 
-#ifdef NO_SEGMENTED_MEMORY
 #define LOAD_MIO0_TEXTURE(seg, romStart, romEnd) \
     CMD_BBH(0x1A, 0x0C, 0x0000), \
     CMD_PTR(NULL), \
     CMD_PTR(NULL)
-#else
-#define LOAD_MIO0_TEXTURE(seg, romStart, romEnd) \
-    CMD_BBH(0x1A, 0x0C, seg), \
-    CMD_PTR(romStart), \
-    CMD_PTR(romEnd)
-#endif
 
 #define INIT_LEVEL() \
     CMD_BBH(0x1B, 0x04, 0x0000)
@@ -313,5 +275,41 @@
 
 #define GET_OR_SET(op, var) \
     CMD_BBBB(0x3C, 0x04, op, var)
+
+#define ADV_DEMO() \
+    CMD_BBH(0x3D, 0x04, 0x0000)
+
+#define CLEAR_DEMO_PTR() \
+    CMD_BBH(0x3E, 0x04, 0x0000)
+
+// coop
+
+#define OBJECT_WITH_ACTS_EXT(model, posX, posY, posZ, angleX, angleY, angleZ, behParam, beh, acts) \
+    CMD_BBBB(0x3F, 0x18, acts, model), \
+    CMD_HHHHHH(posX, posY, posZ, angleX, angleY, angleZ), \
+    CMD_W(behParam), \
+    CMD_PTR(beh)
+
+#define OBJECT_WITH_ACTS_EXT2(model, posX, posY, posZ, angleX, angleY, angleZ, behParam, beh, acts) \
+    CMD_BBBB(0x40, 0x1C, acts, 0), \
+    CMD_HHHHHH(posX, posY, posZ, angleX, angleY, angleZ), \
+    CMD_W(behParam), \
+    CMD_PTR(model), \
+    CMD_PTR(beh)
+
+#define OBJECT_EXT(model, posX, posY, posZ, angleX, angleY, angleZ, behParam, beh) \
+    OBJECT_WITH_ACTS_EXT(model, posX, posY, posZ, angleX, angleY, angleZ, behParam, beh, 0x1F)
+
+#define OBJECT_EXT2(model, posX, posY, posZ, angleX, angleY, angleZ, behParam, beh) \
+    OBJECT_WITH_ACTS_EXT2(model, posX, posY, posZ, angleX, angleY, angleZ, behParam, beh, 0x1F)
+
+#define LOAD_MODEL_FROM_GEO_EXT(model, geo) \
+    CMD_BBH(0x41, 0x08, model), \
+    CMD_PTR(geo)
+
+#define JUMP_AREA_EXT(op, arg, target) \
+    CMD_BBBB(0x42, 0x0C, op, 0x00), \
+    CMD_W(arg), \
+    CMD_PTR(target)
 
 #endif // LEVEL_COMMANDS_H

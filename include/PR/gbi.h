@@ -21,6 +21,7 @@
 #define _GBI_H_
 
 #include <PR/ultratypes.h>
+#include "src/pc/djui/djui_gbi.h"
 
 /*
  * To use the F3DEX ucodes, define F3DEX_GBI before include this file.
@@ -117,6 +118,11 @@
 #define G_SPECIAL_1		0xd5
 #define G_SPECIAL_2		0xd4
 #define G_SPECIAL_3		0xd3
+
+#ifdef F3DEX_GBI_2E
+/* extended commands */
+#define G_COPYMEM		0xd2
+#endif
 
 #define G_VTX			0x01
 #define G_MODIFYVTX		0x02
@@ -1110,11 +1116,7 @@
  * Vertex (set up for use with colors)
  */
 typedef struct {
-#ifndef GBI_FLOATS
-	short		ob[3];	/* x, y, z */
-#else
 	float		ob[3];	/* x, y, z */
-#endif
 	unsigned short	flag;
 	short		tc[2];	/* texture coord */
 	unsigned char	cn[4];	/* color & alpha */
@@ -1124,11 +1126,7 @@ typedef struct {
  * Vertex (set up for use with normals)
  */
 typedef struct {
-#ifndef GBI_FLOATS
-	short		ob[3];	/* x, y, z */
-#else
 	float		ob[3];	/* x, y, z */
-#endif
 	unsigned short	flag;
 	short		tc[2];	/* texture coord */
 	signed char	n[3];	/* normal */
@@ -1177,23 +1175,9 @@ typedef struct {
 	unsigned char	v[3];
 } Tri;
 
-#ifndef GBI_FLOATS
-/*
- * 4x4 matrix, fixed point s15.16 format.
- * First 8 words are integer portion of the 4x4 matrix
- * Last 8 words are the fraction portion of the 4x4 matrix
- */
-typedef s32	Mtx_t[4][4];
-
-typedef union {
-    Mtx_t		m;
-    long long int	force_structure_alignment;
-} Mtx;
-#else
 typedef struct {
     float m[4][4];
 } Mtx;
-#endif
 
 /*
  * Viewport
@@ -1811,6 +1795,22 @@ typedef union {
 	 _SHIFTL((ofs)/8,8,8)|_SHIFTL((idx),0,8)),			\
         (uintptr_t)(adrs)						\
 }}
+
+#ifdef F3DEX_GBI_2E
+#define	gCopyMemEXT(pkt, c, idx, dst, src, len)				\
+{									\
+	Gfx *_g = (Gfx *)(pkt);						\
+	_g->words.w0 = (_SHIFTL((c),24,8)|_SHIFTL((src)/8,16,8)|	\
+			_SHIFTL((dst)/8,8,8)|_SHIFTL((idx),0,8));	\
+	_g->words.w1 = (uintptr_t)(((len)-1)/8);				\
+}
+#define	gsCopyMemEXT(c, idx, dst, src, len)					\
+{{									\
+	(_SHIFTL((c),24,8)|_SHIFTL((src)/8,16,8)|	\
+	 _SHIFTL((dst)/8,8,8)|_SHIFTL((idx),0,8)),			\
+	(uintptr_t)(((len)-1)/8)						\
+}}
+#endif
 
 #define	gSPNoOp(pkt)		gDma0p(pkt, G_SPNOOP, 0, 0)
 #define	gsSPNoOp()		gsDma0p(G_SPNOOP, 0, 0)
@@ -2562,6 +2562,23 @@ typedef union {
 # define gsSPLight(l, n)	\
 	 gsDma1p(    G_MOVEMEM, l, sizeof(Light),((n)-1)*2+G_MV_L0)
 #endif	/* F3DEX_GBI_2 */
+
+/*
+ * EXTENDED COMMAND
+ * Copy one light's parameters to the other.
+ */
+#ifdef F3DEX_GBI_2E
+#define gSPCopyLightEXT(pkt, dst, src) \
+    gCopyMemEXT((pkt),G_COPYMEM,G_MV_LIGHT,(dst)*24+24,(src)*24+24,sizeof(Light))
+#define gsSPCopyLightEXT(dst, src) \
+    gsCopyMemEXT(     G_COPYMEM,G_MV_LIGHT,(dst)*24+24,(src)*24+24,sizeof(Light))
+#define gSPCopyLightsPlayerPart(pkt, part) \
+    gSPCopyLightEXT((pkt), 1, ((2 * ((part) + 1)) + 1)); \
+    gSPCopyLightEXT((pkt), 2, ((2 * ((part) + 1)) + 2));
+#define gsSPCopyLightsPlayerPart(part) \
+    gsSPCopyLightEXT(1, ((2 * ((part) + 1)) + 1)), \
+    gsSPCopyLightEXT(2, ((2 * ((part) + 1)) + 2))
+#endif
 
 /*
  * gSPLightColor changes color of light without recalculating light direction

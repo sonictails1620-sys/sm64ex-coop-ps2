@@ -1,15 +1,16 @@
-typedef unsigned char Color[3];
-#define MAX_PLAYERS 4
 #include <stdbool.h>
-#ifndef TYPES_H
-#define TYPES_H
+#define MAX_PLAYERS 4
+typedef unsigned char Color[3];
+#ifndef _SM64_TYPES_H_
+#define _SM64_TYPES_H_
 
 // This file contains various data types used in Super Mario 64 that don't yet
 // have an appropriate header.
 
 #include <ultra64.h>
 #include "macros.h"
-
+#include "pc/network/version.h"
+#include "src/pc/platform.h"
 
 // Certain functions are marked as having return values, but do not
 // actually return a value. This causes undefined behavior, which we'd rather
@@ -21,21 +22,20 @@ typedef unsigned char Color[3];
     #define BAD_RETURN(cmd) cmd
 #endif
 
-
 struct Controller
 {
   /*0x00*/ s16 rawStickX;       //
   /*0x02*/ s16 rawStickY;       //
-  /*0x04*/ float stickX;        // [-64, 64] positive is right
-  /*0x08*/ float stickY;        // [-64, 64] positive is up
-  /*0x0C*/ float stickMag;      // distance from center [0, 64]
+  /*0x04*/ f32 stickX;        // [-64, 64] positive is right
+  /*0x08*/ f32 stickY;        // [-64, 64] positive is up
+  /*0x0C*/ f32 stickMag;      // distance from center [0, 64]
   /*0x10*/ u16 buttonDown;
   /*0x12*/ u16 buttonPressed;
   /*0x14*/ OSContStatus *statusData;
   /*0x18*/ OSContPad *controllerData;
-#ifdef VERSION_SH
-  /*0x1C*/ int port;
-#endif
+  /*0x1C*/ s32 port;
+  /*ext */ s16 extStickX;       // additional (right) stick values
+  /*ext */ s16 extStickY;
 };
 
 typedef f32 Vec2f[2];
@@ -55,6 +55,9 @@ typedef s16 Collision;
 typedef s16 Trajectory;
 typedef s16 PaintingData;
 typedef uintptr_t BehaviorScript;
+typedef u8 Texture;
+
+typedef u8 Color[3];
 
 enum SpTaskState {
     SPTASK_STATE_NOT_STARTED,
@@ -62,6 +65,12 @@ enum SpTaskState {
     SPTASK_STATE_INTERRUPTED,
     SPTASK_STATE_FINISHED,
     SPTASK_STATE_FINISHED_DP
+};
+
+enum AreaTimerType {
+    AREA_TIMER_TYPE_NONE,
+    AREA_TIMER_TYPE_LOOP,
+    AREA_TIMER_TYPE_MAXIMUM,
 };
 
 struct SPTask
@@ -89,11 +98,11 @@ struct VblankHandler
 
 struct Animation {
     /*0x00*/ s16 flags;
-    /*0x02*/ s16 unk02;
-    /*0x04*/ s16 unk04;
-    /*0x06*/ s16 unk06;
-    /*0x08*/ s16 unk08;
-    /*0x0A*/ s16 unk0A;
+    /*0x02*/ s16 animYTransDivisor;
+    /*0x04*/ s16 startFrame;
+    /*0x06*/ s16 loopStart;
+    /*0x08*/ s16 loopEnd;
+    /*0x0A*/ s16 unusedBoneCount;
     /*0x0C*/ const s16 *values;
     /*0x10*/ const u16 *index;
     /*0x14*/ u32 length; // only used with Mario animations to determine how much to load. 0 otherwise.
@@ -109,10 +118,11 @@ struct GraphNode
     /*0x08*/ struct GraphNode *next;
     /*0x0C*/ struct GraphNode *parent;
     /*0x10*/ struct GraphNode *children;
+    /*0x14*/ const void *georef;
+    /*????*/ u8 extraFlags;
 };
 
-// struct AnimInfo?
-struct GraphNodeObject_sub
+struct AnimInfo
 {
     /*0x00 0x38*/ s16 animID;
     /*0x02 0x3A*/ s16 animYTrans;
@@ -121,21 +131,37 @@ struct GraphNodeObject_sub
     /*0x0A 0x42*/ u16 animTimer;
     /*0x0C 0x44*/ s32 animFrameAccelAssist;
     /*0x10 0x48*/ s32 animAccel;
+    s16 prevAnimFrame;
+    s16 prevAnimID;
+    u32 prevAnimFrameTimestamp;
+    struct Animation *prevAnimPtr;
 };
 
 struct GraphNodeObject
 {
     /*0x00*/ struct GraphNode node;
     /*0x14*/ struct GraphNode *sharedChild;
-    /*0x18*/ s8 unk18;
-    /*0x19*/ s8 unk19;
+    /*0x18*/ s8 areaIndex;
+    /*0x19*/ s8 activeAreaIndex;
     /*0x1A*/ Vec3s angle;
     /*0x20*/ Vec3f pos;
+    Vec3s prevAngle;
+    Vec3f prevPos;
+    u32 prevTimestamp;
+    Vec3f prevShadowPos;
+    u32 prevShadowPosTimestamp;
     /*0x2C*/ Vec3f scale;
-    /*0x38*/ struct GraphNodeObject_sub unk38;
+    Vec3f prevScale;
+    u32 prevScaleTimestamp;
+    /*0x38*/ struct AnimInfo animInfo;
     /*0x4C*/ struct SpawnInfo *unk4C;
     /*0x50*/ Mat4 *throwMatrix; // matrix ptr
+    Mat4 prevThrowMatrix;
+    u32 prevThrowMatrixTimestamp;
+    Mat4 *throwMatrixPrev;
     /*0x54*/ Vec3f cameraToObject;
+    u32 skipInterpolationTimestamp;
+    bool skipInViewCheck;
 };
 
 struct ObjectNode
@@ -165,19 +191,7 @@ struct Object
         s32 asS32[0x50];
         s16 asS16[0x50][2];
         f32 asF32[0x50];
-#if !IS_64_BIT
-        s16 *asS16P[0x50];
-        s32 *asS32P[0x50];
-        struct Animation **asAnims[0x50];
-        struct Waypoint *asWaypoint[0x50];
-        struct ChainSegment *asChainSegment[0x50];
-        struct Object *asObject[0x50];
-        struct Surface *asSurface[0x50];
-        void *asVoidPtr[0x50];
-        const void *asConstVoidPtr[0x50];
-#endif
     } rawData;
-#if IS_64_BIT
     union {
         s16 *asS16P[0x50];
         s32 *asS32P[0x50];
@@ -189,7 +203,6 @@ struct Object
         void *asVoidPtr[0x50];
         const void *asConstVoidPtr[0x50];
     } ptrData;
-#endif
     /*0x1C8*/ u32 unused1;
     /*0x1CC*/ const BehaviorScript *curBhvCommand;
     /*0x1D0*/ u32 bhvStackIndex;
@@ -202,11 +215,20 @@ struct Object
     /*0x204*/ f32 hurtboxHeight;
     /*0x208*/ f32 hitboxDownOffset;
     /*0x20C*/ const BehaviorScript *behavior;
-    /*0x210*/ u32 unused2;
+    /*0x210*/ u32 heldByPlayerIndex;
     /*0x214*/ struct Object *platform;
-    /*0x218*/ void *collisionData;
+    /*0x218*/ Collision *collisionData;
     /*0x21C*/ Mat4 transform;
     /*0x25C*/ void *respawnInfo;
+    /*?????*/ u8 coopFlags;
+    /*?????*/ enum AreaTimerType areaTimerType;
+    /*?????*/ u32 areaTimer;
+    /*?????*/ u32 areaTimerDuration;
+    /*?????*/ void (*areaTimerRunOnceCallback)(void);
+    /*?????*/ u8 globalPlayerIndex;
+    /*?????*/ struct Object* usingObj;
+    /*?????*/ u8 hookRender;
+    /*?????*/ u8 setHome;
 };
 
 struct ObjectHitbox
@@ -246,6 +268,10 @@ struct Surface
     } normal;
     /*0x28*/ f32 originOffset;
     /*0x2C*/ struct Object *object;
+    Vec3s prevVertex1;
+    Vec3s prevVertex2;
+    Vec3s prevVertex3;
+    u32 modifiedTimestamp;
 };
 
 struct MarioBodyState
@@ -261,7 +287,11 @@ struct MarioBodyState
     /*0x0C*/ Vec3s torsoAngle;
     /*0x12*/ Vec3s headAngle;
     /*0x18*/ Vec3f heldObjLastPosition; /// also known as HOLP
-    u8 padding[4];
+    /*????*/ Vec3f torsoPos;
+    /*????*/ Vec3f handFootPos[4];
+    /*????*/ u32 updateTorsoTime;
+    /*????*/ Vec3f headPos;
+    //u8 padding[4];
 };
 
 struct OffsetSizePair
@@ -287,7 +317,7 @@ struct MarioAnimation
 
 struct MarioState
 {
-    /*0x00*/ u16 unk00;
+    /*0x00*/ u16 playerIndex;
     /*0x02*/ u16 input;
     /*0x04*/ u32 flags;
     /*0x08*/ u32 particleFlags;
@@ -347,6 +377,48 @@ struct MarioState
     /*0xBC*/ f32 peakHeight;
     /*0xC0*/ f32 quicksandDepth;
     /*0xC4*/ f32 unkC4;
+    /*0xC8*/ s16 currentRoom;
+    /*0xCA*/ struct Object* heldByObj;
+    /*????*/ u8 isSnoring;
+    /*????*/ struct Object* bubbleObj;
+    /*????*/ u8 freeze;
+
+    // Variables for a spline curve animation (used for the flight path in the grand star cutscene)
+    /*????*/ Vec4s* splineKeyframe;
+    /*????*/ f32 splineKeyframeFraction;
+    /*????*/ s32 splineState;
+
+    /*????*/ Vec3f nonInstantWarpPos;
+    /*????*/ struct Character* character;
+    /*????*/ u8 wasNetworkVisible;
+    /*????*/ f32 minimumBoneY;
+    /*????*/ f32 curAnimOffset;
+    /*????*/ u8 knockbackTimer;
+    /*????*/ u8 specialTripleJump;
+    /*????*/ Vec3f wallNormal;
 };
 
-#endif // TYPES_H
+struct TextureInfo
+{
+    u8* texture;
+    u8 bitSize;
+    u32 width;
+    u32 height;
+};
+
+#define PLAY_MODE_NORMAL 0
+#define PLAY_MODE_PAUSED 2
+#define PLAY_MODE_CHANGE_AREA 3
+#define PLAY_MODE_CHANGE_LEVEL 4
+#define PLAY_MODE_FRAME_ADVANCE 5
+
+#define MAX_PLAYERS 16
+
+#define COOP_OBJ_FLAG_NETWORK  (1 << 0)
+#define COOP_OBJ_FLAG_LUA      (1 << 1)
+#define COOP_OBJ_FLAG_NON_SYNC (1 << 2)
+
+#include "src/game/characters.h"
+#include "data/dynos.c.h"
+
+#endif // _SM64_TYPES_H_
