@@ -1,3 +1,4 @@
+#define MAX_PLAYERS 4
 #include <stdbool.h>
 #ifndef TYPES_H
 #define TYPES_H
