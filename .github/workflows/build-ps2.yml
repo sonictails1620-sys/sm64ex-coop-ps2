@@ -17,7 +17,7 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          apk add --no-cache python3 make git gcc musl-dev curl cdrkit
+          apk add --no-cache python3 make git gcc g++ musl-dev curl cdrkit
 
       - name: Prepare baserom
         env:
