@@ -25,10 +25,12 @@ UNUSED Vec3s gVec3sOne = { 1, 1, 1 };
 void init_scene_graph_node_links(struct GraphNode *graphNode, s32 type) {
     graphNode->type = type;
     graphNode->flags = GRAPH_RENDER_ACTIVE;
+    graphNode->extraFlags = 0;
     graphNode->prev = graphNode;
     graphNode->next = graphNode;
     graphNode->parent = NULL;
     graphNode->children = NULL;
+    graphNode->georef = NULL;
 }
 
 /**
@@ -191,6 +193,7 @@ struct GraphNodeCamera *init_graph_node_camera(struct AllocOnlyPool *pool,
                                                f32 *focus, GraphNodeFunc func, s32 mode) {
     if (pool != NULL) {
         graphNode = alloc_only_pool_alloc(pool, sizeof(struct GraphNodeCamera));
+        graphNode->config.camera = NULL;
     }
 
     if (graphNode != NULL) {
@@ -290,6 +293,7 @@ struct GraphNodeScale *init_graph_node_scale(struct AllocOnlyPool *pool,
         init_scene_graph_node_links(&graphNode->node, GRAPH_NODE_TYPE_SCALE);
         graphNode->node.flags = (drawingLayer << 8) | (graphNode->node.flags & 0xFF);
         graphNode->scale = scale;
+        graphNode->prevScale = scale;
         graphNode->displayList = displayList;
     }
 
@@ -314,13 +318,14 @@ struct GraphNodeObject *init_graph_node_object(struct AllocOnlyPool *pool,
         vec3s_copy(graphNode->angle, angle);
         graphNode->sharedChild = sharedChild;
         graphNode->throwMatrix = NULL;
-        graphNode->unk38.animID = 0;
-        graphNode->unk38.curAnim = NULL;
-        graphNode->unk38.animFrame = 0;
-        graphNode->unk38.animFrameAccelAssist = 0;
-        graphNode->unk38.animAccel = 0x10000;
-        graphNode->unk38.animTimer = 0;
+        graphNode->animInfo.animID = 0;
+        graphNode->animInfo.curAnim = NULL;
+        graphNode->animInfo.animFrame = 0;
+        graphNode->animInfo.animFrameAccelAssist = 0;
+        graphNode->animInfo.animAccel = 0x10000;
+        graphNode->animInfo.animTimer = 0;
         graphNode->node.flags |= GRAPH_RENDER_HAS_ANIMATION;
+        dynos_actor_override((void*)&graphNode->sharedChild);
     }
 
     return graphNode;
@@ -438,6 +443,7 @@ struct GraphNodeObjectParent *init_graph_node_object_parent(struct AllocOnlyPool
     if (graphNode != NULL) {
         init_scene_graph_node_links(&graphNode->node, GRAPH_NODE_TYPE_OBJECT_PARENT);
         graphNode->sharedChild = sharedChild;
+        dynos_actor_override((void*)&graphNode->sharedChild);
     }
 
     return graphNode;
@@ -546,6 +552,28 @@ struct GraphNode *geo_add_child(struct GraphNode *parent, struct GraphNode *chil
     return childNode;
 }
 
+struct GraphNode* geo_remove_child_from_parent(struct GraphNode* parent, struct GraphNode* graphNode) {
+    struct GraphNode** firstChild;
+    firstChild = &parent->children;
+
+    // Remove link with siblings
+    graphNode->prev->next = graphNode->next;
+    graphNode->next->prev = graphNode->prev;
+
+    // If this node was the first child, a new first child must be chosen
+    if (*firstChild == graphNode) {
+        // The list is circular, so this checks whether it was the only child
+        if (graphNode->next == graphNode) {
+            *firstChild = NULL; // Parent has no children anymore
+        }
+        else {
+            *firstChild = graphNode->next; // Choose a new first child
+        }
+    }
+
+    return parent;
+}
+
 /**
  * Remove a node from the scene graph. It changes the links with its
  * siblings and with its parent, it doesn't deallocate the memory
@@ -556,12 +584,16 @@ struct GraphNode *geo_remove_child(struct GraphNode *graphNode) {
     struct GraphNode *parent;
     struct GraphNode **firstChild;
 
+    if (graphNode == NULL) { return NULL; }
+
     parent = graphNode->parent;
     firstChild = &parent->children;
 
     // Remove link with siblings
-    graphNode->prev->next = graphNode->next;
-    graphNode->next->prev = graphNode->prev;
+    if (graphNode->prev != NULL && graphNode->next != NULL) {
+        graphNode->prev->next = graphNode->next;
+        graphNode->next->prev = graphNode->prev;
+    }
 
     // If this node was the first child, a new first child must be chosen
     if (*firstChild == graphNode) {
@@ -698,7 +730,8 @@ void geo_obj_init(struct GraphNodeObject *graphNode, void *sharedChild, Vec3f po
     graphNode->sharedChild = sharedChild;
     graphNode->unk4C = 0;
     graphNode->throwMatrix = NULL;
-    graphNode->unk38.curAnim = NULL;
+    graphNode->animInfo.curAnim = NULL;
+    dynos_actor_override((void*)&graphNode->sharedChild);
 
     graphNode->node.flags |= GRAPH_RENDER_ACTIVE;
     graphNode->node.flags &= ~GRAPH_RENDER_INVISIBLE;
@@ -717,12 +750,13 @@ void geo_obj_init_spawninfo(struct GraphNodeObject *graphNode, struct SpawnInfo 
     graphNode->pos[1] = (f32) spawn->startPos[1];
     graphNode->pos[2] = (f32) spawn->startPos[2];
 
-    graphNode->unk18 = spawn->areaIndex;
-    graphNode->unk19 = spawn->activeAreaIndex;
+    graphNode->areaIndex = spawn->areaIndex;
+    graphNode->activeAreaIndex = spawn->activeAreaIndex;
     graphNode->sharedChild = spawn->unk18;
     graphNode->unk4C = spawn;
     graphNode->throwMatrix = NULL;
-    graphNode->unk38.curAnim = 0;
+    graphNode->animInfo.curAnim = 0;
+    dynos_actor_override((void*)&graphNode->sharedChild);
 
     graphNode->node.flags |= GRAPH_RENDER_ACTIVE;
     graphNode->node.flags &= ~GRAPH_RENDER_INVISIBLE;
@@ -734,14 +768,18 @@ void geo_obj_init_spawninfo(struct GraphNodeObject *graphNode, struct SpawnInfo 
  * Initialize the animation of an object node
  */
 void geo_obj_init_animation(struct GraphNodeObject *graphNode, struct Animation **animPtrAddr) {
+    if (graphNode == NULL)    { return; }
+    if (animPtrAddr == NULL)  { return; }
+    if (*animPtrAddr == NULL) { return; }
+
     struct Animation **animSegmented = segmented_to_virtual(animPtrAddr);
     struct Animation *anim = segmented_to_virtual(*animSegmented);
 
-    if (graphNode->unk38.curAnim != anim) {
-        graphNode->unk38.curAnim = anim;
-        graphNode->unk38.animFrame = anim->unk04 + ((anim->flags & ANIM_FLAG_FORWARD) ? 1 : -1);
-        graphNode->unk38.animAccel = 0;
-        graphNode->unk38.animYTrans = 0;
+    if (graphNode->animInfo.curAnim != anim) {
+        graphNode->animInfo.curAnim = anim;
+        graphNode->animInfo.animFrame = anim->startFrame + ((anim->flags & ANIM_FLAG_FORWARD) ? 1 : -1);
+        graphNode->animInfo.animAccel = 0;
+        graphNode->animInfo.animYTrans = 0;
     }
 }
 
@@ -749,18 +787,22 @@ void geo_obj_init_animation(struct GraphNodeObject *graphNode, struct Animation 
  * Initialize the animation of an object node
  */
 void geo_obj_init_animation_accel(struct GraphNodeObject *graphNode, struct Animation **animPtrAddr, u32 animAccel) {
+    if (graphNode == NULL)    { return; }
+    if (animPtrAddr == NULL)  { return; }
+    if (*animPtrAddr == NULL) { return; }
+
     struct Animation **animSegmented = segmented_to_virtual(animPtrAddr);
     struct Animation *anim = segmented_to_virtual(*animSegmented);
 
-    if (graphNode->unk38.curAnim != anim) {
-        graphNode->unk38.curAnim = anim;
-        graphNode->unk38.animYTrans = 0;
-        graphNode->unk38.animFrameAccelAssist =
-            (anim->unk04 << 16) + ((anim->flags & ANIM_FLAG_FORWARD) ? animAccel : -animAccel);
-        graphNode->unk38.animFrame = graphNode->unk38.animFrameAccelAssist >> 16;
+    if (graphNode->animInfo.curAnim != anim) {
+        graphNode->animInfo.curAnim = anim;
+        graphNode->animInfo.animYTrans = 0;
+        graphNode->animInfo.animFrameAccelAssist =
+            (anim->startFrame << 16) + ((anim->flags & ANIM_FLAG_FORWARD) ? animAccel : -animAccel);
+        graphNode->animInfo.animFrame = graphNode->animInfo.animFrameAccelAssist >> 16;
     }
 
-    graphNode->unk38.animAccel = animAccel;
+    graphNode->animInfo.animAccel = animAccel;
 }
 
 /**
@@ -789,11 +831,12 @@ s32 retrieve_animation_index(s32 frame, u16 **attributes) {
  * whether it plays forwards or backwards, and whether it stops or loops at
  * the end etc.
  */
-s16 geo_update_animation_frame(struct GraphNodeObject_sub *obj, s32 *accelAssist) {
+s16 geo_update_animation_frame(struct AnimInfo *obj, s32 *accelAssist) {
     s32 result;
     struct Animation *anim;
 
     anim = obj->curAnim;
+    if (anim == NULL) { return obj->animFrame; }
 
     if (obj->animTimer == gAreaUpdateCounter || anim->flags & ANIM_FLAG_2) {
         if (accelAssist != NULL) {
@@ -810,11 +853,11 @@ s16 geo_update_animation_frame(struct GraphNodeObject_sub *obj, s32 *accelAssist
             result = (obj->animFrame - 1) << 16;
         }
 
-        if (GET_HIGH_S16_OF_32(result) < anim->unk06) {
+        if (GET_HIGH_S16_OF_32(result) < anim->loopStart) {
             if (anim->flags & ANIM_FLAG_NOLOOP) {
-                SET_HIGH_S16_OF_32(result, anim->unk06);
+                SET_HIGH_S16_OF_32(result, anim->loopStart);
             } else {
-                SET_HIGH_S16_OF_32(result, anim->unk08 - 1);
+                SET_HIGH_S16_OF_32(result, anim->loopEnd - 1);
             }
         }
     } else {
@@ -824,11 +867,11 @@ s16 geo_update_animation_frame(struct GraphNodeObject_sub *obj, s32 *accelAssist
             result = (obj->animFrame + 1) << 16;
         }
 
-        if (GET_HIGH_S16_OF_32(result) >= anim->unk08) {
+        if (GET_HIGH_S16_OF_32(result) >= anim->loopEnd) {
             if (anim->flags & ANIM_FLAG_NOLOOP) {
-                SET_HIGH_S16_OF_32(result, anim->unk08 - 1);
+                SET_HIGH_S16_OF_32(result, anim->loopEnd - 1);
             } else {
-                SET_HIGH_S16_OF_32(result, anim->unk06);
+                SET_HIGH_S16_OF_32(result, anim->loopStart);
             }
         }
     }
@@ -849,27 +892,21 @@ s16 geo_update_animation_frame(struct GraphNodeObject_sub *obj, s32 *accelAssist
  * animations without lateral translation.
  */
 void geo_retreive_animation_translation(struct GraphNodeObject *obj, Vec3f position) {
-    struct Animation *animation = obj->unk38.curAnim;
-    u16 *attribute;
-    s16 *values;
-    s16 frame;
+    struct Animation *animation = obj->animInfo.curAnim;
 
     if (animation != NULL) {
-        attribute = segmented_to_virtual((void *) animation->index);
-        values = segmented_to_virtual((void *) animation->values);
+        u16 *attribute = segmented_to_virtual((void *) animation->index);
+        s16 *values = segmented_to_virtual((void *) animation->values);
 
-        frame = obj->unk38.animFrame;
+        s16 frame = obj->animInfo.animFrame;
 
         if (frame < 0) {
             frame = 0;
         }
 
-        if (1) // ? necessary to match
-        {
-            position[0] = (f32) values[retrieve_animation_index(frame, &attribute)];
-            position[1] = (f32) values[retrieve_animation_index(frame, &attribute)];
-            position[2] = (f32) values[retrieve_animation_index(frame, &attribute)];
-        }
+        position[0] = (f32) values[retrieve_animation_index(frame, &attribute)];
+        position[1] = (f32) values[retrieve_animation_index(frame, &attribute)];
+        position[2] = (f32) values[retrieve_animation_index(frame, &attribute)];
     } else {
         vec3f_set(position, 0, 0, 0);
     }

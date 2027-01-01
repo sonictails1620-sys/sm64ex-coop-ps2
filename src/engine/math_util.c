@@ -7,11 +7,6 @@
 
 #include "trig_tables.inc.c"
 
-// Variables for a spline curve animation (used for the flight path in the grand star cutscene)
-Vec4s *gSplineKeyframe;
-float gSplineKeyframeFraction;
-int gSplineState;
-
 // These functions have bogus return values.
 // Disable the compiler warning.
 #pragma GCC diagnostic push
@@ -22,7 +17,7 @@ void *vec3f_copy(Vec3f dest, Vec3f src) {
     dest[0] = src[0];
     dest[1] = src[1];
     dest[2] = src[2];
-    return &dest; //! warning: function returns address of local variable
+    return dest;
 }
 
 /// Set vector 'dest' to (x, y, z)
@@ -30,7 +25,7 @@ void *vec3f_set(Vec3f dest, f32 x, f32 y, f32 z) {
     dest[0] = x;
     dest[1] = y;
     dest[2] = z;
-    return &dest; //! warning: function returns address of local variable
+    return dest;
 }
 
 /// Add vector 'a' to 'dest'
@@ -38,7 +33,7 @@ void *vec3f_add(Vec3f dest, Vec3f a) {
     dest[0] += a[0];
     dest[1] += a[1];
     dest[2] += a[2];
-    return &dest; //! warning: function returns address of local variable
+    return dest;
 }
 
 /// Make 'dest' the sum of vectors a and b.
@@ -46,7 +41,15 @@ void *vec3f_sum(Vec3f dest, Vec3f a, Vec3f b) {
     dest[0] = a[0] + b[0];
     dest[1] = a[1] + b[1];
     dest[2] = a[2] + b[2];
-    return &dest; //! warning: function returns address of local variable
+    return dest;
+}
+
+/// Multiply vector 'dest' by a
+void *vec3f_mul(Vec3f dest, f32 a) {
+    dest[0] *= a;
+    dest[1] *= a;
+    dest[2] *= a;
+    return dest;
 }
 
 /// Copy vector src to dest
@@ -54,7 +57,7 @@ void *vec3s_copy(Vec3s dest, Vec3s src) {
     dest[0] = src[0];
     dest[1] = src[1];
     dest[2] = src[2];
-    return &dest; //! warning: function returns address of local variable
+    return dest;
 }
 
 /// Set vector 'dest' to (x, y, z)
@@ -62,7 +65,7 @@ void *vec3s_set(Vec3s dest, s16 x, s16 y, s16 z) {
     dest[0] = x;
     dest[1] = y;
     dest[2] = z;
-    return &dest; //! warning: function returns address of local variable
+    return dest;
 }
 
 /// Add vector a to 'dest'
@@ -70,7 +73,7 @@ void *vec3s_add(Vec3s dest, Vec3s a) {
     dest[0] += a[0];
     dest[1] += a[1];
     dest[2] += a[2];
-    return &dest; //! warning: function returns address of local variable
+    return dest;
 }
 
 /// Make 'dest' the sum of vectors a and b.
@@ -78,15 +81,15 @@ void *vec3s_sum(Vec3s dest, Vec3s a, Vec3s b) {
     dest[0] = a[0] + b[0];
     dest[1] = a[1] + b[1];
     dest[2] = a[2] + b[2];
-    return &dest; //! warning: function returns address of local variable
+    return dest;
 }
 
-/// Subtract vector a from 'dest'
-void *vec3s_sub(Vec3s dest, Vec3s a) {
-    dest[0] -= a[0];
-    dest[1] -= a[1];
-    dest[2] -= a[2];
-    return &dest; //! warning: function returns address of local variable
+/// Make 'dest' the difference of vectors a and b.
+void *vec3f_dif(Vec3f dest, Vec3f a, Vec3f b) {
+    dest[0] = a[0] - b[0];
+    dest[1] = a[1] - b[1];
+    dest[2] = a[2] - b[2];
+    return dest;
 }
 
 /// Convert short vector a to float vector 'dest'
@@ -94,7 +97,7 @@ void *vec3s_to_vec3f(Vec3f dest, Vec3s a) {
     dest[0] = a[0];
     dest[1] = a[1];
     dest[2] = a[2];
-    return &dest; //! warning: function returns address of local variable
+    return dest;
 }
 
 /**
@@ -106,7 +109,7 @@ void *vec3f_to_vec3s(Vec3s dest, Vec3f a) {
     dest[0] = a[0] + ((a[0] > 0) ? 0.5f : -0.5f);
     dest[1] = a[1] + ((a[1] > 0) ? 0.5f : -0.5f);
     dest[2] = a[2] + ((a[2] > 0) ? 0.5f : -0.5f);
-    return &dest; //! warning: function returns address of local variable
+    return dest;
 }
 
 /**
@@ -118,7 +121,7 @@ void *find_vector_perpendicular_to_plane(Vec3f dest, Vec3f a, Vec3f b, Vec3f c) 
     dest[0] = (b[1] - a[1]) * (c[2] - b[2]) - (c[1] - b[1]) * (b[2] - a[2]);
     dest[1] = (b[2] - a[2]) * (c[0] - b[0]) - (c[2] - b[2]) * (b[0] - a[0]);
     dest[2] = (b[0] - a[0]) * (c[1] - b[1]) - (c[0] - b[0]) * (b[1] - a[1]);
-    return &dest; //! warning: function returns address of local variable
+    return dest;
 }
 
 /// Make vector 'dest' the cross product of vectors a and b.
@@ -126,18 +129,74 @@ void *vec3f_cross(Vec3f dest, Vec3f a, Vec3f b) {
     dest[0] = a[1] * b[2] - b[1] * a[2];
     dest[1] = a[2] * b[0] - b[2] * a[0];
     dest[2] = a[0] * b[1] - b[0] * a[1];
-    return &dest; //! warning: function returns address of local variable
+    return dest;
 }
 
 /// Scale vector 'dest' so it has length 1
 void *vec3f_normalize(Vec3f dest) {
-    //! Possible division by zero
-    f32 invsqrt = 1.0f / sqrtf(dest[0] * dest[0] + dest[1] * dest[1] + dest[2] * dest[2]);
+    f32 div = sqrtf(dest[0] * dest[0] + dest[1] * dest[1] + dest[2] * dest[2]);
+    if (div == 0) {
+        dest[0] = 0;
+        dest[1] = 0;
+        dest[2] = 0;
+        return dest;
+    }
+
+    f32 invsqrt = 1.0f / div;
 
     dest[0] *= invsqrt;
     dest[1] *= invsqrt;
     dest[2] *= invsqrt;
-    return &dest; //! warning: function returns address of local variable
+    return dest;
+}
+
+/// Get length of vector 'a'
+f32 vec3f_length(Vec3f a)
+{
+	return sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+}
+
+/// Get dot product of vectors 'a' and 'b'
+f32 vec3f_dot(Vec3f a, Vec3f b)
+{
+	return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+/// takes respective scales of vecA and vecB, and sums them
+void vec3f_combine(Vec3f dest, Vec3f vecA, Vec3f vecB, f32 sclA, f32 sclB) {
+    register int i;
+
+    for (i = 0; i < 3; ++i) {
+        dest[i] = vecA[i] * sclA + vecB[i] * sclB;
+    }
+}
+
+/**
+ * Returns a vector rotated around the z axis, then the x axis, then the y
+ * axis.
+ */
+void *vec3f_rotate_zxy(Vec3f dest, Vec3s rotate) {
+    Vec3f v = { dest[0], dest[1], dest[2] };
+    
+    f32 sx = sins(rotate[0]);
+    f32 cx = coss(rotate[0]);
+
+    f32 sy = sins(rotate[1]);
+    f32 cy = coss(rotate[1]);
+
+    f32 sz = sins(rotate[2]);
+    f32 cz = coss(rotate[2]);
+    
+    f32 sysz = (sy * sz);
+    f32 cycz = (cy * cz);
+    f32 cysz = (cy * sz);
+    f32 sycz = (sy * cz);
+
+    dest[0] = v[0] * ((sysz * sx) + cycz) + v[1] * ((sycz * sx) - cysz) + v[2] * (cx * sy);
+    dest[1] = v[0] * (cx * sz) + v[1] * (cx * cz) + v[2] * -sx;
+    dest[2] = v[0] * ((cysz * sx) - sycz) + v[1] * ((cycz * sx) + sysz) + v[2] * (cx * cy);
+    
+    return &dest;
 }
 
 #pragma GCC diagnostic pop
@@ -159,7 +218,8 @@ void mtxf_copy(Mat4 dest, Mat4 src) {
 void mtxf_identity(Mat4 mtx) {
     register s32 i;
     register f32 *dest;
-    // Note: These loops need to be on one line to match on PAL
+    // These loops must be one line to match on -O2
+
     // initialize everything except the first and last cells to 0
     for (dest = (f32 *) mtx + 1, i = 0; i < 14; dest++, i++) *dest = 0;
 
@@ -340,6 +400,32 @@ void mtxf_billboard(Mat4 dest, Mat4 mtx, Vec3f position, s16 angle) {
     dest[1][0] = -dest[0][1];
     dest[1][1] = dest[0][0];
     dest[1][2] = 0;
+    dest[1][3] = 0;
+
+    dest[2][0] = 0;
+    dest[2][1] = 0;
+    dest[2][2] = 1;
+    dest[2][3] = 0;
+
+    dest[3][0] =
+        mtx[0][0] * position[0] + mtx[1][0] * position[1] + mtx[2][0] * position[2] + mtx[3][0];
+    dest[3][1] =
+        mtx[0][1] * position[0] + mtx[1][1] * position[1] + mtx[2][1] * position[2] + mtx[3][1];
+    dest[3][2] =
+        mtx[0][2] * position[0] + mtx[1][2] * position[1] + mtx[2][2] * position[2] + mtx[3][2];
+    dest[3][3] = 1;
+}
+
+// straight up mtxf_billboard but minus the dest[1][n] lines. transform for cylindrical billboards
+void mtxf_cylboard(Mat4 dest, Mat4 mtx, Vec3f position, s16 angle) {
+    dest[0][0] = coss(angle);
+    dest[0][1] = sins(angle);
+    dest[0][2] = 0;
+    dest[0][3] = 0;
+
+    dest[1][0] = mtx[1][0];
+    dest[1][1] = mtx[1][1];
+    dest[1][2] = mtx[1][2];
     dest[1][3] = 0;
 
     dest[2][0] = 0;
@@ -597,6 +683,55 @@ void mtxf_rotate_xy(Mtx *mtx, s16 angle) {
 }
 
 /**
+ * Get inverse matrix 'dest' of matrix 'src'.
+ *
+ * fast inverse matrix code is brought over from "inverse.c" from Graphics Gems II
+ * Author: Kevin Wu
+ * additional Graphics Gems code by Andrew Glassner and Rod G. Bogart
+ * http://www.realtimerendering.com/resources/GraphicsGems/gemsii/inverse.c
+ *
+ * this function assumes the transform is affine
+ * matrix perspective is not used in SM64, so this isn't a concern
+ * furthermore, this is currently only used to get the inverse of the camera transform
+ * because that is always orthonormal, the determinant will never be 0, so that check is removed
+ */
+void mtxf_inverse(register Mat4 dest, register Mat4 src) {
+    register f32 det_1;
+    Mat4 buf;
+
+    // calculating the determinant has been reduced since the check is removed
+    det_1 = 1.0f / (
+          src[0][0] * src[1][1] * src[2][2]
+        + src[0][1] * src[1][2] * src[2][0]
+        + src[0][2] * src[1][0] * src[2][1]
+        - src[0][2] * src[1][1] * src[2][0]
+        - src[0][1] * src[1][0] * src[2][2]
+        - src[0][0] * src[1][2] * src[2][1]
+    );
+
+    // inverse of axis vectors (adj(A) / det(A))
+    buf[0][0] = (src[1][1] * src[2][2] - src[1][2] * src[2][1]) * det_1;
+    buf[1][0] = (src[1][2] * src[2][0] - src[1][0] * src[2][2]) * det_1;
+    buf[2][0] = (src[1][0] * src[2][1] - src[1][1] * src[2][0]) * det_1;
+    buf[0][1] = (src[0][2] * src[2][1] - src[0][1] * src[2][2]) * det_1;
+    buf[1][1] = (src[0][0] * src[2][2] - src[0][2] * src[2][0]) * det_1;
+    buf[2][1] = (src[0][1] * src[2][0] - src[0][0] * src[2][1]) * det_1;
+    buf[0][2] = (src[0][1] * src[1][2] - src[0][2] * src[1][1]) * det_1;
+    buf[1][2] = (src[0][2] * src[1][0] - src[0][0] * src[1][2]) * det_1;
+    buf[2][2] = (src[0][0] * src[1][1] - src[0][1] * src[1][0]) * det_1;
+
+    // inverse of translation (-C * inv(A))
+    buf[3][0] = -src[3][0] * buf[0][0] - src[3][1] * buf[1][0] - src[3][2] * buf[2][0];
+    buf[3][1] = -src[3][0] * buf[0][1] - src[3][1] * buf[1][1] - src[3][2] * buf[2][1];
+    buf[3][2] = -src[3][0] * buf[0][2] - src[3][1] * buf[1][2] - src[3][2] * buf[2][2];
+
+    buf[0][3] = buf[1][3] = buf[2][3] = 0.0f;
+    buf[3][3] = 1.0f;
+
+    memcpy(dest, buf, sizeof(f32) * 4 * 4);
+}
+
+/**
  * Extract a position given an object's transformation matrix and a camera matrix.
  * This is used for determining the world position of the held object: since objMtx
  * inherits the transformation from both the camera and Mario, it calculates this
@@ -693,7 +828,9 @@ static u16 atan2_lookup(f32 y, f32 x) {
     if (x == 0) {
         ret = gArctanTable[0];
     } else {
-        ret = gArctanTable[(s32)(y / x * 1024 + 0.5f)];
+        s32 index = (s32)(y / x * 1024 + 0.5f);
+        if (index >= 0x401 || index < 0) { index = 0; }
+        ret = gArctanTable[index];
     }
     return ret;
 }
@@ -777,14 +914,14 @@ f32 atan2f(f32 y, f32 x) {
  * [0, 0, 0, 0, 1, 2, ... n-1, n, n, n, n]
  * TODO: verify the classification of the spline / figure out how polynomials were computed
  */
-void spline_get_weights(Vec4f result, f32 t, UNUSED s32 c) {
+void spline_get_weights(struct MarioState* m, Vec4f result, f32 t, UNUSED s32 c) {
     f32 tinv = 1 - t;
     f32 tinv2 = tinv * tinv;
     f32 tinv3 = tinv2 * tinv;
     f32 t2 = t * t;
     f32 t3 = t2 * t;
 
-    switch (gSplineState) {
+    switch (m->splineState) {
         case CURVE_BEGIN_1:
             result[0] = tinv3;
             result[1] = t3 * 1.75f - t2 * 4.5f + t * 3.0f;
@@ -826,10 +963,10 @@ void spline_get_weights(Vec4f result, f32 t, UNUSED s32 c) {
  * The array should end with three entries with s=0 (infinite keyframe duration).
  * That's because the spline has a 3rd degree polynomial, so it looks 3 points ahead.
  */
-void anim_spline_init(Vec4s *keyFrames) {
-    gSplineKeyframe = keyFrames;
-    gSplineKeyframeFraction = 0;
-    gSplineState = 1;
+void anim_spline_init(struct MarioState* m, Vec4s *keyFrames) {
+    m->splineKeyframe = keyFrames;
+    m->splineKeyframeFraction = 0;
+    m->splineState = 1;
 }
 
 /**
@@ -837,36 +974,71 @@ void anim_spline_init(Vec4s *keyFrames) {
  * anim_spline_init should be called before polling for vectors.
  * Returns TRUE when the last point is reached, FALSE otherwise.
  */
-s32 anim_spline_poll(Vec3f result) {
-    Vec4f weights;
+s32 anim_spline_poll(struct MarioState* m, Vec3f result) {
+    Vec4f weights = { 0 };
     s32 i;
     s32 hasEnded = FALSE;
 
     vec3f_copy(result, gVec3fZero);
-    spline_get_weights(weights, gSplineKeyframeFraction, gSplineState);
+    spline_get_weights(m, weights, m->splineKeyframeFraction, m->splineState);
+
+    if (m->splineKeyframe == NULL) { return FALSE; }
+
     for (i = 0; i < 4; i++) {
-        result[0] += weights[i] * gSplineKeyframe[i][1];
-        result[1] += weights[i] * gSplineKeyframe[i][2];
-        result[2] += weights[i] * gSplineKeyframe[i][3];
+        result[0] += weights[i] * m->splineKeyframe[i][1];
+        result[1] += weights[i] * m->splineKeyframe[i][2];
+        result[2] += weights[i] * m->splineKeyframe[i][3];
     }
 
-    if ((gSplineKeyframeFraction += gSplineKeyframe[0][0] / 1000.0f) >= 1) {
-        gSplineKeyframe++;
-        gSplineKeyframeFraction--;
-        switch (gSplineState) {
+    if ((m->splineKeyframeFraction += m->splineKeyframe[0][0] / 1000.0f) >= 1) {
+        m->splineKeyframe++;
+        m->splineKeyframeFraction--;
+        switch (m->splineState) {
             case CURVE_END_2:
                 hasEnded = TRUE;
                 break;
             case CURVE_MIDDLE:
-                if (gSplineKeyframe[2][0] == 0) {
-                    gSplineState = CURVE_END_1;
+                if (m->splineKeyframe[2][0] == 0) {
+                    m->splineState = CURVE_END_1;
                 }
                 break;
             default:
-                gSplineState++;
+                m->splineState++;
                 break;
         }
     }
 
     return hasEnded;
+}
+
+/**
+ * Returns the second value if it does not equal zero.
+ */
+f32 not_zero(f32 value, f32 replacement) {
+    if (replacement != 0) {
+        return replacement;
+    }
+    return value;
+}
+
+void vec3f_project(Vec3f vec, Vec3f onto, Vec3f out) {
+    f32 numerator = vec3f_dot(vec, onto);
+    f32 denominator = vec3f_dot(onto, onto);
+    if (denominator == 0) {
+        out[0] = 0;
+        out[1] = 0;
+        out[2] = 0;
+        return;
+    }
+    vec3f_copy(out, onto);
+    vec3f_mul(out, numerator / denominator);
+}
+
+f32 vec3f_dist(Vec3f v1, Vec3f v2) {
+    Vec3f diff = {
+        v1[0] - v2[0],
+        v1[1] - v2[1],
+        v1[2] - v2[2],
+    };
+    return vec3f_length(diff);
 }

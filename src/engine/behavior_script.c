@@ -3,6 +3,7 @@
 #include "sm64.h"
 #include "behavior_data.h"
 #include "behavior_script.h"
+#include "engine/level_script.h"
 #include "game/area.h"
 #include "game/behavior_actions.h"
 #include "game/game_init.h"
@@ -13,6 +14,12 @@
 #include "game/object_list_processor.h"
 #include "graph_node.h"
 #include "surface_collision.h"
+#include "pc/network/network.h"
+#include "pc/mods/mods.h"
+#include "pc/lua/smlua.h"
+#include "pc/lua/smlua_hooks.h"
+#include "pc/lua/smlua_utils.h"
+#include "game/rng_position.h"
 
 // Macros for retrieving arguments from behavior scripts.
 #define BHV_CMD_GET_1ST_U8(index)  (u8)((gCurBhvCommand[index] >> 24) & 0xFF) // unused
@@ -38,6 +45,22 @@ static void goto_behavior_unused(const BehaviorScript *bhvAddr) {
 
 // Generate a pseudorandom integer from 0 to 65535 from the random seed, and update the seed.
 u16 random_u16(void) {
+    u16 savedSeed = gRandomSeed16;
+    struct SyncObject* so = NULL;
+
+    if (gOverrideRngPosition != NULL) {
+        // override this function for rng positions
+        gRandomSeed16 = gOverrideRngPosition->seed;
+    } else if (gCurrentObject->oSyncID != 0) {
+        // override this function for synchronized entities
+        so = sync_object_get(gCurrentObject->oSyncID);
+        if (so != NULL && so->o == gCurrentObject) {
+            gRandomSeed16 = so->randomSeed;
+        } else {
+            so = NULL;
+        }
+    }
+
     u16 temp1, temp2;
 
     if (gRandomSeed16 == 22026) {
@@ -60,6 +83,17 @@ u16 random_u16(void) {
         }
     } else {
         gRandomSeed16 = temp2 ^ 0x8180;
+    }
+
+    // restore seed
+    if (gOverrideRngPosition != NULL) {
+        gOverrideRngPosition->seed = gRandomSeed16;
+        gRandomSeed16 = savedSeed;
+        return gOverrideRngPosition->seed;
+    } else if (so != NULL) {
+        so->randomSeed = gRandomSeed16;
+        gRandomSeed16 = savedSeed;
+        return so->randomSeed;
     }
 
     return gRandomSeed16;
@@ -140,12 +174,20 @@ static s32 bhv_cmd_billboard(void) {
     return BHV_PROC_CONTINUE;
 }
 
+// Command 0x
+static s32 bhv_cmd_cylboard(void) {
+    gCurrentObject->header.gfx.node.flags |= GRAPH_RENDER_CYLBOARD;
+
+    gCurBhvCommand++;
+    return BHV_PROC_CONTINUE;
+}
+
 // Command 0x1B: Sets the current model ID of the object.
 // Usage: SET_MODEL(modelID)
 static s32 bhv_cmd_set_model(void) {
     s32 modelID = BHV_CMD_GET_2ND_S16(0);
 
-    gCurrentObject->header.gfx.sharedChild = gLoadedGraphNodes[modelID];
+    obj_set_model(gCurrentObject, modelID);
 
     gCurBhvCommand++;
     return BHV_PROC_CONTINUE;
@@ -158,7 +200,9 @@ static s32 bhv_cmd_spawn_child(void) {
     const BehaviorScript *behavior = BHV_CMD_GET_VPTR(2);
 
     struct Object *child = spawn_object_at_origin(gCurrentObject, 0, model, behavior);
-    obj_copy_pos_and_angle(child, gCurrentObject);
+    if (child != NULL) {
+        obj_copy_pos_and_angle(child, gCurrentObject);
+    }
 
     gCurBhvCommand += 3;
     return BHV_PROC_CONTINUE;
@@ -171,9 +215,11 @@ static s32 bhv_cmd_spawn_obj(void) {
     const BehaviorScript *behavior = BHV_CMD_GET_VPTR(2);
 
     struct Object *object = spawn_object_at_origin(gCurrentObject, 0, model, behavior);
-    obj_copy_pos_and_angle(object, gCurrentObject);
-    // TODO: Does this cmd need renaming? This line is the only difference between this and the above func.
-    gCurrentObject->prevObj = object;
+    if (object != NULL) {
+        obj_copy_pos_and_angle(object, gCurrentObject);
+        // TODO: Does this cmd need renaming? This line is the only difference between this and the above func.
+        gCurrentObject->prevObj = object;
+    }
 
     gCurBhvCommand += 3;
     return BHV_PROC_CONTINUE;
@@ -187,8 +233,10 @@ static s32 bhv_cmd_spawn_child_with_param(void) {
     const BehaviorScript *behavior = BHV_CMD_GET_VPTR(2);
 
     struct Object *child = spawn_object_at_origin(gCurrentObject, 0, modelID, behavior);
-    obj_copy_pos_and_angle(child, gCurrentObject);
-    child->oBehParams2ndByte = bhvParam;
+    if (child != NULL) {
+        obj_copy_pos_and_angle(child, gCurrentObject);
+        child->oBehParams2ndByte = bhvParam;
+    }
 
     gCurBhvCommand += 3;
     return BHV_PROC_CONTINUE;
@@ -732,7 +780,7 @@ static s32 bhv_cmd_set_int_random_from_table(void) {
 static s32 bhv_cmd_load_collision_data(void) {
     u32 *collisionData = segmented_to_virtual(BHV_CMD_GET_VPTR(1));
 
-    gCurrentObject->collisionData = collisionData;
+    gCurrentObject->collisionData = (Collision*)collisionData;
 
     gCurBhvCommand += 2;
     return BHV_PROC_CONTINUE;
@@ -741,10 +789,12 @@ static s32 bhv_cmd_load_collision_data(void) {
 // Command 0x2D: Sets the home position of the object to its current position.
 // Usage: SET_HOME()
 static s32 bhv_cmd_set_home(void) {
-    gCurrentObject->oHomeX = gCurrentObject->oPosX;
-    gCurrentObject->oHomeY = gCurrentObject->oPosY;
-    gCurrentObject->oHomeZ = gCurrentObject->oPosZ;
-
+    if (!(gCurrentObject->coopFlags & (COOP_OBJ_FLAG_LUA | COOP_OBJ_FLAG_NETWORK))) {
+        gCurrentObject->oHomeX = gCurrentObject->oPosX;
+        gCurrentObject->oHomeY = gCurrentObject->oPosY;
+        gCurrentObject->oHomeZ = gCurrentObject->oPosZ;
+        gCurrentObject->setHome = TRUE;
+    }
     gCurBhvCommand++;
     return BHV_PROC_CONTINUE;
 }
@@ -839,76 +889,419 @@ static s32 bhv_cmd_animate_texture(void) {
     return BHV_PROC_CONTINUE;
 }
 
+// Command 0x39: Defines the id of the behavior script, used for synchronization
+// Usage: ID(index)
+static s32 bhv_cmd_id(void) {
+    gCurBhvCommand++;
+    return BHV_PROC_CONTINUE;
+}
+
+// Command 0x3A: Jumps to a new behavior command and stores the return address in the object's behavior stack.
+// Usage: CALL_EXT(addr)
+static s32 bhv_cmd_call_ext(void) {
+    gCurBhvCommand++;
+
+    BehaviorScript *behavior = (BehaviorScript *)gCurrentObject->behavior;
+
+    s32 modIndex = dynos_behavior_get_active_mod_index(behavior);
+    if (modIndex == -1) {
+        LOG_ERROR("Could not find behavior script mod index.");
+        return BHV_PROC_CONTINUE;
+    }
+
+    const char *behStr = dynos_behavior_get_token(behavior, BHV_CMD_GET_U32(0));
+
+    gSmLuaConvertSuccess = true;
+    enum BehaviorId behId = smlua_get_integer_mod_variable(modIndex, behStr);
+
+    if (!gSmLuaConvertSuccess) {
+        gSmLuaConvertSuccess = true;
+        behId = smlua_get_any_integer_mod_variable(behStr);
+    }
+
+    if (!gSmLuaConvertSuccess) {
+        LOG_LUA("Failed to call address, could not find behavior '%s'", behStr);
+        return BHV_PROC_CONTINUE;
+    }
+
+    cur_obj_bhv_stack_push(BHV_CMD_GET_ADDR_OF_CMD(1)); // Store address of the next bhv command in the stack.
+    const BehaviorScript *jumpAddress = (BehaviorScript *)get_behavior_from_id(behId);
+    gCurBhvCommand = jumpAddress; // Jump to the new address.
+
+    return BHV_PROC_CONTINUE;
+}
+
+// Command 0x3B: Jumps to a new behavior script without saving anything.
+// Usage: GOTO_EXT(addr)
+static s32 bhv_cmd_goto_ext(void) {
+    BehaviorScript *behavior = (BehaviorScript *)gCurrentObject->behavior;
+
+    s32 modIndex = dynos_behavior_get_active_mod_index(behavior);
+    if (modIndex == -1) {
+        LOG_ERROR("Could not find behavior script mod index.");
+        return BHV_PROC_CONTINUE;
+    }
+
+    const char *behStr = dynos_behavior_get_token(behavior, BHV_CMD_GET_U32(0));
+
+    gSmLuaConvertSuccess = true;
+    enum BehaviorId behId = smlua_get_integer_mod_variable(modIndex, behStr);
+
+    if (!gSmLuaConvertSuccess) {
+        gSmLuaConvertSuccess = true;
+        behId = smlua_get_any_integer_mod_variable(behStr);
+    }
+
+    if (!gSmLuaConvertSuccess) {
+        LOG_LUA("Failed to jump to address, could not find behavior '%s'", behStr);
+        return BHV_PROC_CONTINUE;
+    }
+
+    gCurBhvCommand = (BehaviorScript *)get_behavior_from_id(behId); // Jump directly to address
+    return BHV_PROC_CONTINUE;
+}
+
+// Command 0x3C: Executes a lua function. Function must not take or return any values.
+// Usage: CALL_NATIVE_EXT(func)
+static s32 bhv_cmd_call_native_ext(void) {
+    BehaviorScript *behavior = (BehaviorScript *)gCurrentObject->behavior;
+
+    s32 modIndex = dynos_behavior_get_active_mod_index(behavior);
+    if (modIndex == -1) {
+        LOG_ERROR("Could not find behavior script mod index.");
+        gCurBhvCommand += 2;
+        return BHV_PROC_CONTINUE;
+    }
+
+    const char *funcStr = dynos_behavior_get_token(behavior, BHV_CMD_GET_U32(1));
+
+    gSmLuaConvertSuccess = true;
+    LuaFunction funcRef = smlua_get_function_mod_variable(modIndex, funcStr);
+
+    if (!gSmLuaConvertSuccess) {
+        gSmLuaConvertSuccess = true;
+        funcRef = smlua_get_any_function_mod_variable(funcStr);
+    }
+
+    if (!gSmLuaConvertSuccess || funcRef == 0) {
+        LOG_LUA("Failed to call lua function, could not find lua function '%s'", funcStr);
+        gCurBhvCommand += 2;
+        return BHV_PROC_CONTINUE;
+    }
+    
+    // Get our mod.
+    struct Mod *mod = gActiveMods.entries[modIndex];
+
+    // Push the callback onto the stack
+    lua_rawgeti(gLuaState, LUA_REGISTRYINDEX, funcRef);
+
+    // Push object
+    smlua_push_object(gLuaState, LOT_OBJECT, gCurrentObject);
+
+    // Call the callback
+    if (0 != smlua_call_hook(gLuaState, 1, 0, 0, mod)) {
+        LOG_LUA("Failed to call the function callback: '%s'", funcStr);
+    }
+
+    gCurBhvCommand += 2;
+    return BHV_PROC_CONTINUE;
+}
+
+// Command 0x3D: Spawns a child object with the specified model and behavior.
+// Usage: SPAWN_CHILD_EXT(modelID, behavior)
+static s32 bhv_cmd_spawn_child_ext(void) {
+    u32 model = BHV_CMD_GET_U32(1);
+
+    BehaviorScript *behavior = (BehaviorScript *)gCurrentObject->behavior;
+
+    s32 modIndex = dynos_behavior_get_active_mod_index(behavior);
+    if (modIndex == -1) {
+        LOG_ERROR("Could not find behavior script mod index.");
+        gCurBhvCommand += 3;
+        return BHV_PROC_CONTINUE;
+    }
+
+    const char *behStr = dynos_behavior_get_token(behavior, BHV_CMD_GET_U32(2));
+
+    gSmLuaConvertSuccess = true;
+    enum BehaviorId behId = smlua_get_integer_mod_variable(modIndex, behStr);
+
+    if (!gSmLuaConvertSuccess) {
+        gSmLuaConvertSuccess = true;
+        behId = smlua_get_any_integer_mod_variable(behStr);
+    }
+
+    if (!gSmLuaConvertSuccess) {
+        LOG_LUA("Failed to spawn custom child, could not find behavior '%s'", behStr);
+        gCurBhvCommand += 3;
+        return BHV_PROC_CONTINUE;
+    }
+    
+    BehaviorScript *childBhvScript = (BehaviorScript *)get_behavior_from_id(behId);
+    if (childBhvScript == NULL) {
+        LOG_LUA("Failed to spawn custom child, could not get behavior '%s' from the id %u.", behStr, behId);
+        gCurBhvCommand += 3;
+        return BHV_PROC_CONTINUE;
+    }
+
+    struct Object *child = spawn_object_at_origin(gCurrentObject, 0, model, childBhvScript);
+    if (child != NULL) {
+        obj_copy_pos_and_angle(child, gCurrentObject);
+    }
+
+    gCurBhvCommand += 3;
+    return BHV_PROC_CONTINUE;
+}
+
+// Command 0x3E: Spawns a child object with the specified model and behavior, plus a behavior param.
+// Usage: SPAWN_CHILD_WITH_PARAM_EXT(bhvParam, modelID, behavior)
+static s32 bhv_cmd_spawn_child_with_param_ext(void) {
+    u32 bhvParam = BHV_CMD_GET_2ND_S16(0);
+    u32 modelID = BHV_CMD_GET_U32(1);
+
+    BehaviorScript *behavior = (BehaviorScript *)gCurrentObject->behavior;
+
+    s32 modIndex = dynos_behavior_get_active_mod_index(behavior);
+    if (modIndex == -1) {
+        LOG_ERROR("Could not find behavior script mod index.");
+        gCurBhvCommand += 3;
+        return BHV_PROC_CONTINUE;
+    }
+
+    const char *behStr = dynos_behavior_get_token(behavior, BHV_CMD_GET_U32(2));
+
+    gSmLuaConvertSuccess = true;
+    enum BehaviorId behId = smlua_get_integer_mod_variable(modIndex, behStr);
+
+    if (!gSmLuaConvertSuccess) {
+        gSmLuaConvertSuccess = true;
+        behId = smlua_get_any_integer_mod_variable(behStr);
+    }
+
+    if (!gSmLuaConvertSuccess) {
+        LOG_LUA("Failed to spawn custom child with params, could not find behavior '%s'", behStr);
+        gCurBhvCommand += 3;
+        return BHV_PROC_CONTINUE;
+    }
+    
+    BehaviorScript *childBhvScript = (BehaviorScript *)get_behavior_from_id(behId);
+    if (childBhvScript == NULL) {
+        LOG_LUA("Failed to spawn custom child with params, could not get behavior '%s' from the id %u.", behStr, behId);
+        gCurBhvCommand += 3;
+        return BHV_PROC_CONTINUE;
+    }
+
+    struct Object *child = spawn_object_at_origin(gCurrentObject, 0, modelID, childBhvScript);
+    if (child != NULL) {
+        obj_copy_pos_and_angle(child, gCurrentObject);
+        child->oBehParams2ndByte = bhvParam;
+    }
+
+    gCurBhvCommand += 3;
+    return BHV_PROC_CONTINUE;
+}
+
+// Command 0x3F: Spawns a new object with the specified model and behavior.
+// Usage: SPAWN_OBJ_EXT(modelID, behavior)
+static s32 bhv_cmd_spawn_obj_ext(void) {
+    u32 modelID = BHV_CMD_GET_U32(1);
+
+    BehaviorScript *behavior = (BehaviorScript *)gCurrentObject->behavior;
+
+    s32 modIndex = dynos_behavior_get_active_mod_index(behavior);
+    if (modIndex == -1) {
+        LOG_ERROR("Could not find behavior script mod index.");
+        gCurBhvCommand += 3;
+        return BHV_PROC_CONTINUE;
+    }
+
+    const char *behStr = dynos_behavior_get_token(behavior, BHV_CMD_GET_U32(2));
+
+    gSmLuaConvertSuccess = true;
+    enum BehaviorId behId = smlua_get_integer_mod_variable(modIndex, behStr);
+
+    if (!gSmLuaConvertSuccess) {
+        gSmLuaConvertSuccess = true;
+        behId = smlua_get_any_integer_mod_variable(behStr);
+    }
+
+    if (!gSmLuaConvertSuccess) {
+        LOG_LUA("Failed to spawn custom object, could not find behavior '%s'", behStr);
+        gCurBhvCommand += 3;
+        return BHV_PROC_CONTINUE;
+    }
+    
+    BehaviorScript *objBhvScript = (BehaviorScript *)get_behavior_from_id(behId);
+    if (objBhvScript == NULL) {
+        LOG_LUA("Failed to spawn custom object, could not get behavior '%s' from the id %u.", behStr, behId);
+        gCurBhvCommand += 3;
+        return BHV_PROC_CONTINUE;
+    }
+
+    struct Object *object = spawn_object_at_origin(gCurrentObject, 0, modelID, objBhvScript);
+    if (object != NULL) {
+        obj_copy_pos_and_angle(object, gCurrentObject);
+        gCurrentObject->prevObj = object;
+    }
+
+    gCurBhvCommand += 3;
+    return BHV_PROC_CONTINUE;
+}
+
+// Command 0x40: Loads the animations for the object. <field> is always set to oAnimations.
+// Usage: LOAD_ANIMATIONS_EXT(field, anims)
+static s32 bhv_cmd_load_animations_ext(void) {
+    //u8 field = BHV_CMD_GET_2ND_U8(0);
+    
+    printf("LOAD_ANIMATIONS_EXT is not yet supported! Skipping behavior command.\n");
+    
+    //BehaviorScript *behavior = (BehaviorScript *)gCurrentObject->behavior;
+
+    //const char *animStr = dynos_behavior_get_token(behavior, BHV_CMD_GET_U32(1));
+
+    //cur_obj_set_vptr(field, BHV_CMD_GET_VPTR(1));
+
+    gCurBhvCommand += 2;
+    return BHV_PROC_CONTINUE;
+}
+
+// Command 0x41: Loads collision data for the object.
+// Usage: LOAD_COLLISION_DATA_EXT(collisionData)
+static s32 bhv_cmd_load_collision_data_ext(void) {
+    BehaviorScript *behavior = (BehaviorScript *)gCurrentObject->behavior;
+
+    const char *collisionDataStr = dynos_behavior_get_token(behavior, BHV_CMD_GET_U32(1));
+    
+    Collision *collisionData = dynos_collision_get(collisionDataStr);
+    if (collisionData == NULL) {
+        LOG_ERROR("Failed to load custom collision, could not get collision from name '%s'", collisionDataStr);
+        gCurBhvCommand += 2;
+        return BHV_PROC_CONTINUE;
+    }
+
+    gCurrentObject->collisionData = collisionData;
+
+    gCurBhvCommand += 2;
+    return BHV_PROC_CONTINUE;
+}
+
 void stub_behavior_script_2(void) {
 }
 
 typedef s32 (*BhvCommandProc)(void);
 static BhvCommandProc BehaviorCmdTable[] = {
-    bhv_cmd_begin,
-    bhv_cmd_delay,
-    bhv_cmd_call,
-    bhv_cmd_return,
-    bhv_cmd_goto,
-    bhv_cmd_begin_repeat,
-    bhv_cmd_end_repeat,
-    bhv_cmd_end_repeat_continue,
-    bhv_cmd_begin_loop,
-    bhv_cmd_end_loop,
-    bhv_cmd_break,
-    bhv_cmd_break_unused,
-    bhv_cmd_call_native,
-    bhv_cmd_add_float,
-    bhv_cmd_set_float,
-    bhv_cmd_add_int,
-    bhv_cmd_set_int,
-    bhv_cmd_or_int,
-    bhv_cmd_bit_clear,
-    bhv_cmd_set_int_rand_rshift,
-    bhv_cmd_set_random_float,
-    bhv_cmd_set_random_int,
-    bhv_cmd_add_random_float,
-    bhv_cmd_add_int_rand_rshift,
-    bhv_cmd_nop_1,
-    bhv_cmd_nop_2,
-    bhv_cmd_nop_3,
-    bhv_cmd_set_model,
-    bhv_cmd_spawn_child,
-    bhv_cmd_deactivate,
-    bhv_cmd_drop_to_floor,
-    bhv_cmd_sum_float,
-    bhv_cmd_sum_int,
-    bhv_cmd_billboard,
-    bhv_cmd_hide,
-    bhv_cmd_set_hitbox,
-    bhv_cmd_nop_4,
-    bhv_cmd_delay_var,
-    bhv_cmd_begin_repeat_unused,
-    bhv_cmd_load_animations,
-    bhv_cmd_animate,
-    bhv_cmd_spawn_child_with_param,
-    bhv_cmd_load_collision_data,
-    bhv_cmd_set_hitbox_with_offset,
-    bhv_cmd_spawn_obj,
-    bhv_cmd_set_home,
-    bhv_cmd_set_hurtbox,
-    bhv_cmd_set_interact_type,
-    bhv_cmd_set_obj_physics,
-    bhv_cmd_set_interact_subtype,
-    bhv_cmd_scale,
-    bhv_cmd_parent_bit_clear,
-    bhv_cmd_animate_texture,
-    bhv_cmd_disable_rendering,
-    bhv_cmd_set_int_unused,
-    bhv_cmd_spawn_water_droplet,
+    bhv_cmd_begin, //00
+    bhv_cmd_delay, //01
+    bhv_cmd_call,  //02
+    bhv_cmd_return, //03
+    bhv_cmd_goto, //04
+    bhv_cmd_begin_repeat, //05
+    bhv_cmd_end_repeat, //06
+    bhv_cmd_end_repeat_continue, //07
+    bhv_cmd_begin_loop, //08
+    bhv_cmd_end_loop, //09
+    bhv_cmd_break, //0A
+    bhv_cmd_break_unused, //0B
+    bhv_cmd_call_native, //0C
+    bhv_cmd_add_float, //0D
+    bhv_cmd_set_float, //0E
+    bhv_cmd_add_int, //0F
+    bhv_cmd_set_int, //10
+    bhv_cmd_or_int, //11
+    bhv_cmd_bit_clear, //12
+    bhv_cmd_set_int_rand_rshift, //13
+    bhv_cmd_set_random_float, //14
+    bhv_cmd_set_random_int, //15
+    bhv_cmd_add_random_float, //16
+    bhv_cmd_add_int_rand_rshift, //17
+    bhv_cmd_nop_1, //18
+    bhv_cmd_nop_2, //19
+    bhv_cmd_nop_3, //1A
+    bhv_cmd_set_model, //1B
+    bhv_cmd_spawn_child, //1C
+    bhv_cmd_deactivate, //1D
+    bhv_cmd_drop_to_floor, //1E
+    bhv_cmd_sum_float, //1F
+    bhv_cmd_sum_int, //20
+    bhv_cmd_billboard, //21
+    bhv_cmd_hide, //22
+    bhv_cmd_set_hitbox, //23
+    bhv_cmd_nop_4, //24
+    bhv_cmd_delay_var, //25
+    bhv_cmd_begin_repeat_unused, //26
+    bhv_cmd_load_animations, //27
+    bhv_cmd_animate, //28
+    bhv_cmd_spawn_child_with_param, //29
+    bhv_cmd_load_collision_data, //2A
+    bhv_cmd_set_hitbox_with_offset, //2B
+    bhv_cmd_spawn_obj, //2C
+    bhv_cmd_set_home, //2D
+    bhv_cmd_set_hurtbox, //2E
+    bhv_cmd_set_interact_type, //2F
+    bhv_cmd_set_obj_physics, //30
+    bhv_cmd_set_interact_subtype, //31
+    bhv_cmd_scale, //32
+    bhv_cmd_parent_bit_clear, //33
+    bhv_cmd_animate_texture, //34
+    bhv_cmd_disable_rendering, //35
+    bhv_cmd_set_int_unused, //36
+    bhv_cmd_spawn_water_droplet, //37
+    bhv_cmd_cylboard, //38
+    bhv_cmd_id, //39
+    bhv_cmd_call_ext, //3A
+    bhv_cmd_goto_ext, //3B
+    bhv_cmd_call_native_ext, //3C
+    bhv_cmd_spawn_child_ext, //3D
+    bhv_cmd_spawn_child_with_param_ext, //3E
+    bhv_cmd_spawn_obj_ext, //3F
+    bhv_cmd_load_animations_ext, //40
+    bhv_cmd_load_collision_data_ext, //41
 };
 
 // Execute the behavior script of the current object, process the object flags, and other miscellaneous code for updating objects.
 void cur_obj_update(void) {
+    // handle network area timer
+    if (gCurrentObject->areaTimerType != AREA_TIMER_TYPE_NONE) {
+        // make sure the area is valid
+        if (gNetworkPlayerLocal == NULL || !gNetworkPlayerLocal->currAreaSyncValid) {
+            goto cur_obj_update_end;
+        }
+
+        // catch up the timer in total loop increments
+        if (gCurrentObject->areaTimerType == AREA_TIMER_TYPE_LOOP) {
+            u32 difference = (gNetworkAreaTimer - gCurrentObject->areaTimer);
+            if (difference >= gCurrentObject->areaTimerDuration) {
+                u32 catchup = difference / gCurrentObject->areaTimerDuration;
+                catchup *= gCurrentObject->areaTimerDuration;
+                gCurrentObject->areaTimer += catchup;
+            }
+        }
+
+        // catch up the timer for maximum
+        if (gCurrentObject->areaTimerType == AREA_TIMER_TYPE_MAXIMUM) {
+            u32 difference = (gNetworkAreaTimer - gCurrentObject->areaTimer);
+            if (difference >= gCurrentObject->areaTimerDuration) {
+                if (gCurrentObject->areaTimer < 10) {
+                    gCurrentObject->areaTimer = gNetworkAreaTimer;
+                } else {
+                    gCurrentObject->areaTimer = (gNetworkAreaTimer - gCurrentObject->areaTimerDuration);
+                }
+            }
+        }
+
+        // cancel object update if it's running faster than the timer
+        if (gCurrentObject->areaTimer > gNetworkAreaTimer) {
+            goto cur_obj_update_end;
+        }
+    }
+
+cur_obj_update_begin:;
+
     UNUSED u32 unused;
 
     s16 objFlags = gCurrentObject->oFlags;
     f32 distanceFromMario;
-    BhvCommandProc bhvCmdProc;
+    BhvCommandProc bhvCmdProc = NULL;
     s32 bhvProcResult;
 
     // Calculate the distance from the object to Mario.
@@ -932,12 +1325,16 @@ void cur_obj_update(void) {
 
     // Execute the behavior script.
     gCurBhvCommand = gCurrentObject->curBhvCommand;
+    u8 skipBehavior = smlua_call_behavior_hook(&gCurBhvCommand, gCurrentObject, true);
 
-    do {
-        bhvCmdProc = BehaviorCmdTable[*gCurBhvCommand >> 24];
-        bhvProcResult = bhvCmdProc();
-    } while (bhvProcResult == BHV_PROC_CONTINUE);
+    if (!skipBehavior) {
+        do {
+            bhvCmdProc = BehaviorCmdTable[*gCurBhvCommand >> 24];
+            bhvProcResult = bhvCmdProc();
+        } while (bhvProcResult == BHV_PROC_CONTINUE);
+    }
 
+    smlua_call_behavior_hook(&gCurBhvCommand, gCurrentObject, false);
     gCurrentObject->curBhvCommand = gCurBhvCommand;
 
     // Increment the object's timer.
@@ -989,15 +1386,62 @@ void cur_obj_update(void) {
     } else if ((objFlags & OBJ_FLAG_COMPUTE_DIST_TO_MARIO) && gCurrentObject->collisionData == NULL) {
         if (!(objFlags & OBJ_FLAG_ACTIVE_FROM_AFAR)) {
             // If the object has a render distance, check if it should be shown.
-            if (distanceFromMario > gCurrentObject->oDrawingDistance) {
+            if (distanceFromMario > gCurrentObject->oDrawingDistance * draw_distance_scalar()) {
                 // Out of render distance, hide the object.
                 gCurrentObject->header.gfx.node.flags &= ~GRAPH_RENDER_ACTIVE;
-                gCurrentObject->activeFlags |= ACTIVE_FLAG_FAR_AWAY;
+
+                // the following flag would deactivate behavior code
+                //gCurrentObject->activeFlags |= ACTIVE_FLAG_FAR_AWAY;
+                gCurrentObject->activeFlags &= ~ACTIVE_FLAG_FAR_AWAY;
+
             } else if (gCurrentObject->oHeldState == HELD_FREE) {
                 // In render distance (and not being held), show the object.
                 gCurrentObject->header.gfx.node.flags |= GRAPH_RENDER_ACTIVE;
                 gCurrentObject->activeFlags &= ~ACTIVE_FLAG_FAR_AWAY;
             }
         }
+    }
+
+    // update network area timer
+    if (gCurrentObject->areaTimerType != AREA_TIMER_TYPE_NONE) {
+        gCurrentObject->areaTimer++;
+        if (gCurrentObject->areaTimer < gNetworkAreaTimer) {
+            goto cur_obj_update_begin;
+        }
+    }
+
+    // call the network area timer's run-once callback
+cur_obj_update_end:;
+    if (gCurrentObject->areaTimerType != AREA_TIMER_TYPE_NONE) {
+        if (gCurrentObject->areaTimerRunOnceCallback != NULL) {
+            gCurrentObject->areaTimerRunOnceCallback();
+        }
+    }
+}
+
+u16 position_based_random_u16(void) {
+    u16 value = (u16)(gCurrentObject->oPosX * 17);
+    value ^= (u16)(gCurrentObject->oPosY * 613);
+    value ^= (u16)(gCurrentObject->oPosZ * 3331);
+    return value;
+}
+
+f32 position_based_random_float_position(void) {
+    f32 rnd = position_based_random_u16();
+    return rnd / (double)0x10000;
+}
+
+u8 cur_obj_is_last_nat_update_per_frame(void) {
+    return (gCurrentObject->areaTimer == (gNetworkAreaTimer - 1));
+}
+
+f32 draw_distance_scalar(void) {
+    switch (configDrawDistance) {
+        case 0: return 0.5f;
+        case 1: return 1.0f;
+        case 2: return 1.5f;
+        case 3: return 3.0f;
+        case 4: return 10.0f;
+        default: return 999.0f;
     }
 }

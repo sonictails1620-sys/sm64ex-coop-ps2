@@ -1,7 +1,5 @@
 #include <ultra64.h>
-#ifdef NO_SEGMENTED_MEMORY
 #include <string.h>
-#endif
 
 #include "sm64.h"
 #include "audio/external.h"
@@ -16,14 +14,20 @@
 #include "game/profiler.h"
 #include "game/save_file.h"
 #include "game/sound_init.h"
+#include "game/level_update.h"
 #include "goddard/renderer.h"
 #include "geo_layout.h"
 #include "graph_node.h"
 #include "level_script.h"
 #include "level_misc_macros.h"
+#include "macro_presets.h"
 #include "math_util.h"
 #include "surface_collision.h"
 #include "surface_load.h"
+#include "level_table.h"
+#include "src/pc/lua/utils/smlua_model_utils.h"
+#include "src/pc/lua/smlua.h"
+#include "src/pc/djui/djui.h"
 
 #define CMD_GET(type, offset) (*(type *) (CMD_PROCESS_OFFSET(offset) + (u8 *) sCurrentCmd))
 
@@ -38,6 +42,9 @@ struct LevelCommand {
 };
 
 enum ScriptStatus { SCRIPT_RUNNING = 1, SCRIPT_PAUSED = 0, SCRIPT_PAUSED2 = -1 };
+
+s32 gLevelScriptModIndex = -1;
+LevelScript* gLevelScriptActive = NULL;
 
 static uintptr_t sStack[32];
 
@@ -54,6 +61,12 @@ static uintptr_t *sStackBase = NULL;
 static s16 sScriptStatus;
 static s32 sRegister;
 static struct LevelCommand *sCurrentCmd;
+
+static u8 sLevelOwnedGraphNodes[MAX_LOADED_GRAPH_NODES] = { 0 };
+
+static s32 eval_script_area(s32 arg) {
+    return (sWarpDest.areaIdx == arg);
+}
 
 static s32 eval_script_op(s8 op, s32 arg) {
     s32 result = 0;
@@ -86,6 +99,23 @@ static s32 eval_script_op(s8 op, s32 arg) {
     }
 
     return result;
+}
+
+static void area_check_red_coin_or_secret(void *arg, bool isMacroObject) {
+    const BehaviorScript *bhv = NULL;
+    if (isMacroObject) {
+        MacroObject index = (*((MacroObject *) arg) & 0x1FF) - 0x1F;
+        if (index >= 0 && index < 366) {
+            bhv = MacroObjectPresets[index].behavior;
+        }
+    } else {
+        bhv = (const BehaviorScript *) arg;
+    }
+    if (bhv == bhvRedCoin) {
+        gAreas[sCurrAreaIndex].numRedCoins++;
+    } else if (bhv == bhvHiddenStarTrigger) {
+        gAreas[sCurrAreaIndex].numSecrets++;
+    }
 }
 
 static void level_cmd_load_and_execute(void) {
@@ -305,6 +335,7 @@ static void level_cmd_init_level(void) {
     clear_objects();
     clear_areas();
     main_pool_push_state();
+    smlua_model_util_clear();
 
     sCurrentCmd = CMD_NEXT;
 }
@@ -313,12 +344,29 @@ static void level_cmd_clear_level(void) {
     clear_objects();
     clear_area_graph_nodes();
     clear_areas();
+
+    // reset the level's graph nodes to NULL
+    for (s32 i = 0; i < MAX_LOADED_GRAPH_NODES; i++) {
+        if (sLevelOwnedGraphNodes[i]) {
+            gLoadedGraphNodes[i] = NULL;
+            sLevelOwnedGraphNodes[i] = false;
+        }
+    }
     main_pool_pop_state();
+
 
     sCurrentCmd = CMD_NEXT;
 }
 
 static void level_cmd_alloc_level_pool(void) {
+
+    // reset level graph node ownership
+    for (s32 i = 0; i < MAX_LOADED_GRAPH_NODES; i++) {
+        if (sLevelOwnedGraphNodes[i]) {
+            sLevelOwnedGraphNodes[i] = false;
+        }
+    }
+
     if (sLevelPool == NULL) {
         sLevelPool = alloc_only_pool_init(main_pool_available() - sizeof(struct AllocOnlyPool),
                                           MEMORY_POOL_LEFT);
@@ -355,6 +403,8 @@ static void level_cmd_begin_area(void) {
         sCurrAreaIndex = areaIndex;
         screenArea->areaIndex = areaIndex;
         gAreas[areaIndex].unk04 = screenArea;
+        gAreas[areaIndex].numRedCoins = 0;
+        gAreas[areaIndex].numSecrets = 0;
 
         if (node != NULL) {
             gAreas[areaIndex].camera = (struct Camera *) node->config.camera;
@@ -373,16 +423,14 @@ static void level_cmd_end_area(void) {
 
 static void level_cmd_load_model_from_dl(void) {
     s16 val1 = CMD_GET(s16, 2) & 0x0FFF;
-#ifdef VERSION_EU
-    s16 val2 = (CMD_GET(s16, 2) & 0xFFFF) >> 12;
-#else
-    s16 val2 = CMD_GET(u16, 2) >> 12;
-#endif
+    s16 val2 = ((u16)CMD_GET(s16, 2)) >> 12;
     void *val3 = CMD_GET(void *, 4);
 
     if (val1 < 256) {
         gLoadedGraphNodes[val1] =
             (struct GraphNode *) init_graph_node_display_list(sLevelPool, 0, val2, val3);
+        sLevelOwnedGraphNodes[val1] = true;
+        smlua_model_util_remember(val1, val2, val3, 1);
     }
 
     sCurrentCmd = CMD_NEXT;
@@ -394,6 +442,8 @@ static void level_cmd_load_model_from_geo(void) {
 
     if (arg0 < 256) {
         gLoadedGraphNodes[arg0] = process_geo_layout(sLevelPool, arg1);
+        sLevelOwnedGraphNodes[arg0] = true;
+        smlua_model_util_remember(arg0, LAYER_OPAQUE, arg1, 0);
     }
 
     sCurrentCmd = CMD_NEXT;
@@ -406,11 +456,7 @@ static void level_cmd_23(void) {
     } arg2;
 
     s16 model = CMD_GET(s16, 2) & 0x0FFF;
-#ifdef VERSION_EU
-    s16 arg0H = (CMD_GET(s16, 2) & 0xFFFF) >> 12;
-#else
-    s16 arg0H = CMD_GET(u16, 2) >> 12;
-#endif
+    s16 arg0H = ((u16)CMD_GET(s16, 2)) >> 12;
     void *arg1 = CMD_GET(void *, 4);
     // load an f32, but using an integer load instruction for some reason (hence the union)
     arg2.i = CMD_GET(s32, 8);
@@ -420,21 +466,37 @@ static void level_cmd_23(void) {
         // is being stored to the array, so cast the pointer.
         gLoadedGraphNodes[model] =
             (struct GraphNode *) init_graph_node_scale(sLevelPool, 0, arg0H, arg1, arg2.f);
+        sLevelOwnedGraphNodes[model] = true;
+        smlua_model_util_remember(model, arg0H, arg1, 1);
     }
 
     sCurrentCmd = CMD_NEXT;
 }
 
 static void level_cmd_init_mario(void) {
-    vec3s_set(gMarioSpawnInfo->startPos, 0, 0, 0);
-    vec3s_set(gMarioSpawnInfo->startAngle, 0, 0, 0);
+    u32 behaviorArg = CMD_GET(u32, 4);
+    behaviorArg = behaviorArg;
+    void* behaviorScript = CMD_GET(void*, 8);
+    struct GraphNode* unk18 = gLoadedGraphNodes[CMD_GET(u8, 3)];
 
-    gMarioSpawnInfo->activeAreaIndex = -1;
-    gMarioSpawnInfo->areaIndex = 0;
-    gMarioSpawnInfo->behaviorArg = CMD_GET(u32, 4);
-    gMarioSpawnInfo->behaviorScript = CMD_GET(void *, 8);
-    gMarioSpawnInfo->unk18 = gLoadedGraphNodes[CMD_GET(u8, 3)];
-    gMarioSpawnInfo->next = NULL;
+    struct SpawnInfo* lastSpawnInfo = NULL;
+    for (s32 i = 0; i < MAX_PLAYERS; i++) {
+        struct SpawnInfo* spawnInfo = &gPlayerSpawnInfos[i];
+        vec3s_set(spawnInfo->startPos, 0, 0, 0);
+        vec3s_set(spawnInfo->startAngle, 0, 0, 0);
+
+        spawnInfo->activeAreaIndex = -1;
+        spawnInfo->areaIndex = 0;
+        spawnInfo->behaviorArg = (u32)i | ((u32)1 << 31);
+        spawnInfo->behaviorScript = behaviorScript;
+        spawnInfo->unk18 = unk18;
+        spawnInfo->next = NULL;
+
+        if (lastSpawnInfo != NULL) {
+            lastSpawnInfo->next = spawnInfo;
+        }
+        lastSpawnInfo = spawnInfo;
+    }
 
     sCurrentCmd = CMD_NEXT;
 }
@@ -465,6 +527,7 @@ static void level_cmd_place_object(void) {
         spawnInfo->next = gAreas[sCurrAreaIndex].objectSpawnInfos;
 
         gAreas[sCurrAreaIndex].objectSpawnInfos = spawnInfo;
+        area_check_red_coin_or_secret(spawnInfo->behaviorScript, false);
     }
 
     sCurrentCmd = CMD_NEXT;
@@ -602,9 +665,6 @@ static void level_cmd_set_gamma(void) {
 
 static void level_cmd_set_terrain_data(void) {
     if (sCurrAreaIndex != -1) {
-#ifndef NO_SEGMENTED_MEMORY
-        gAreas[sCurrAreaIndex].terrainData = segmented_to_virtual(CMD_GET(void *, 4));
-#else
         Collision *data;
         u32 size;
 
@@ -613,7 +673,6 @@ static void level_cmd_set_terrain_data(void) {
         size = get_area_terrain_size(data) * sizeof(Collision);
         gAreas[sCurrAreaIndex].terrainData = alloc_only_pool_alloc(sLevelPool, size);
         memcpy(gAreas[sCurrAreaIndex].terrainData, data, size);
-#endif
     }
     sCurrentCmd = CMD_NEXT;
 }
@@ -627,19 +686,19 @@ static void level_cmd_set_rooms(void) {
 
 static void level_cmd_set_macro_objects(void) {
     if (sCurrAreaIndex != -1) {
-#ifndef NO_SEGMENTED_MEMORY
-        gAreas[sCurrAreaIndex].macroObjects = segmented_to_virtual(CMD_GET(void *, 4));
-#else
         // The game modifies the macro object data (for example marking coins as taken),
         // so it must be reset when the level reloads.
         MacroObject *data = segmented_to_virtual(CMD_GET(void *, 4));
         s32 len = 0;
         while (data[len++] != MACRO_OBJECT_END()) {
+            area_check_red_coin_or_secret(&data[len - 1], true);
             len += 4;
         }
         gAreas[sCurrAreaIndex].macroObjects = alloc_only_pool_alloc(sLevelPool, len * sizeof(MacroObject));
         memcpy(gAreas[sCurrAreaIndex].macroObjects, data, len * sizeof(MacroObject));
-#endif
+
+        gAreas[sCurrAreaIndex].macroObjectsAltered = alloc_only_pool_alloc(sLevelPool, len * sizeof(u8));
+        memset(gAreas[sCurrAreaIndex].macroObjectsAltered, 0, len);
     }
     sCurrentCmd = CMD_NEXT;
 }
@@ -648,7 +707,7 @@ static void level_cmd_load_area(void) {
     s16 areaIndex = CMD_GET(u8, 2);
     UNUSED void *unused = (u8 *) sCurrentCmd + 4;
 
-    func_80320890();
+    stop_sounds_in_continuous_banks();
     load_area(areaIndex);
 
     sCurrentCmd = CMD_NEXT;
@@ -660,15 +719,26 @@ static void level_cmd_unload_area(void) {
 }
 
 static void level_cmd_set_mario_start_pos(void) {
-    gMarioSpawnInfo->areaIndex = CMD_GET(u8, 2);
+    s8 areaIndex = CMD_GET(u8, 2);
+#if IS_64_BIT
+    s16 x = CMD_GET(s16, 6);
+    s16 y = CMD_GET(s16, 8);
+    s16 z = CMD_GET(s16, 10);
+#else
+    Vec3s pos = { 0 };
+    vec3s_copy(pos, CMD_GET(Vec3s, 6));
+#endif
+    s16 angle = CMD_GET(s16, 4);
+    for (s32 i = 0; i < MAX_PLAYERS; i++) {
+        gPlayerSpawnInfos[i].areaIndex = areaIndex;
 
 #if IS_64_BIT
-    vec3s_set(gMarioSpawnInfo->startPos, CMD_GET(s16, 6), CMD_GET(s16, 8), CMD_GET(s16, 10));
+        vec3s_set(gPlayerSpawnInfos[i].startPos, x, y, z);
 #else
-    vec3s_copy(gMarioSpawnInfo->startPos, CMD_GET(Vec3s, 6));
+        vec3s_copy(gPlayerSpawnInfos[i].startPos, pos);
 #endif
-    vec3s_set(gMarioSpawnInfo->startAngle, 0, CMD_GET(s16, 4) * 0x8000 / 180, 0);
-
+        vec3s_set(gPlayerSpawnInfos[i].startAngle, 0, angle * 0x8000 / 180, 0);
+    }
     sCurrentCmd = CMD_NEXT;
 }
 
@@ -694,7 +764,7 @@ static void level_cmd_nop(void) {
 }
 
 static void level_cmd_show_dialog(void) {
-    if (sCurrAreaIndex != -1) {
+    if (sCurrAreaIndex != -1 && !gDjuiInMainMenu) {
         if (CMD_GET(u8, 2) < 2) {
             gAreas[sCurrAreaIndex].dialog[CMD_GET(u8, 2)] = CMD_GET(u8, 3);
         }
@@ -720,6 +790,8 @@ static void level_cmd_38(void) {
     sCurrentCmd = CMD_NEXT;
 }
 
+extern int gPressedStart;
+
 static void level_cmd_get_or_set_var(void) {
     if (CMD_GET(u8, 2) == 0) {
         switch (CMD_GET(u8, 3)) {
@@ -737,6 +809,9 @@ static void level_cmd_get_or_set_var(void) {
                 break;
             case 4:
                 gCurrAreaIndex = sRegister;
+                break;
+            case 5:
+                gPressedStart = sRegister;
                 break;
         }
     } else {
@@ -756,10 +831,189 @@ static void level_cmd_get_or_set_var(void) {
             case 4:
                 sRegister = gCurrAreaIndex;
                 break;
+            case 5:
+                sRegister = gPressedStart;
+                break;
         }
     }
 
     sCurrentCmd = CMD_NEXT;
+}
+
+int gDemoLevels[7] = {
+    LEVEL_BOWSER_1,
+    LEVEL_WF,
+    LEVEL_CCM,
+    LEVEL_BBH,
+    LEVEL_JRB,
+    LEVEL_HMC,
+    LEVEL_PSS
+};
+
+int gDemoLevelID = 0;
+int gDemoInputListID_2 = 0;
+
+extern int start_demo(int);
+
+static void level_cmd_advdemo(void)
+{
+    start_demo(0);
+    if(gDemoLevelID == 6) {
+        sRegister = gDemoLevels[6];
+        gDemoLevelID = 0;
+    } else {
+        sRegister = gDemoLevels[gDemoLevelID++];
+    }
+    sCurrentCmd = CMD_NEXT;
+}
+
+static void level_cmd_cleardemoptr(void)
+{
+    gCurrDemoInput = NULL;
+    sCurrentCmd = CMD_NEXT;
+}
+
+// coop
+static void level_cmd_place_object_ext(void) {
+    u8 val7 = 1 << (gCurrActNum - 1);
+    struct SpawnInfo *spawnInfo;
+
+    u16 modIndex = gLevelScriptModIndex;
+    const char* behStr = dynos_level_get_token(CMD_GET(u32, 20));
+
+    if (gLevelScriptModIndex == -1) {
+        LOG_ERROR("Could not find level script mod index");
+        sCurrentCmd = CMD_NEXT;
+        return;
+    }
+
+    gSmLuaConvertSuccess = true;
+    enum BehaviorId behId = smlua_get_integer_mod_variable(modIndex, behStr);
+
+    if (!gSmLuaConvertSuccess) {
+        gSmLuaConvertSuccess = true;
+        behId = smlua_get_any_integer_mod_variable(behStr);
+    }
+
+    if (!gSmLuaConvertSuccess) {
+        LOG_LUA("Failed to place custom object, could not find behavior '%s'", behStr);
+        sCurrentCmd = CMD_NEXT;
+        return;
+    }
+
+    if (sCurrAreaIndex != -1 && ((CMD_GET(u8, 2) & val7) || CMD_GET(u8, 2) == 0x1F)) {
+        u16 model = CMD_GET(u8, 3);
+        spawnInfo = alloc_only_pool_alloc(sLevelPool, sizeof(struct SpawnInfo));
+
+        spawnInfo->startPos[0] = CMD_GET(s16, 4);
+        spawnInfo->startPos[1] = CMD_GET(s16, 6);
+        spawnInfo->startPos[2] = CMD_GET(s16, 8);
+
+        spawnInfo->startAngle[0] = CMD_GET(s16, 10) * 0x8000 / 180;
+        spawnInfo->startAngle[1] = CMD_GET(s16, 12) * 0x8000 / 180;
+        spawnInfo->startAngle[2] = CMD_GET(s16, 14) * 0x8000 / 180;
+
+        spawnInfo->areaIndex = sCurrAreaIndex;
+        spawnInfo->activeAreaIndex = sCurrAreaIndex;
+
+        spawnInfo->behaviorArg = CMD_GET(u32, 16);
+
+        spawnInfo->behaviorScript = (BehaviorScript*)get_behavior_from_id(behId);
+        spawnInfo->unk18 = gLoadedGraphNodes[model];
+        spawnInfo->next = gAreas[sCurrAreaIndex].objectSpawnInfos;
+
+        gAreas[sCurrAreaIndex].objectSpawnInfos = spawnInfo;
+        area_check_red_coin_or_secret(spawnInfo->behaviorScript, false);
+    }
+
+    sCurrentCmd = CMD_NEXT;
+}
+
+static void level_cmd_place_object_ext2(void) {
+    u8 val7 = 1 << (gCurrActNum - 1);
+    struct SpawnInfo *spawnInfo;
+
+    u16 modIndex = gLevelScriptModIndex;
+    const char* modelStr = dynos_level_get_token(CMD_GET(u32, 20));
+    const char* behStr = dynos_level_get_token(CMD_GET(u32, 24));
+
+    if (gLevelScriptModIndex == -1) {
+        LOG_ERROR("Could not find level script mod index");
+        sCurrentCmd = CMD_NEXT;
+        return;
+    }
+
+    gSmLuaConvertSuccess = true;
+    enum ModelExtendedId modelId = smlua_get_integer_mod_variable(modIndex, modelStr);
+    if (!gSmLuaConvertSuccess) {
+        gSmLuaConvertSuccess = true;
+        modelId = smlua_get_any_integer_mod_variable(modelStr);
+    }
+    if (!gSmLuaConvertSuccess) {
+        LOG_LUA("Failed to place custom object, could not find model '%s'", modelStr);
+        sCurrentCmd = CMD_NEXT;
+        return;
+    }
+
+    gSmLuaConvertSuccess = true;
+    enum BehaviorId behId = smlua_get_integer_mod_variable(modIndex, behStr);
+    if (!gSmLuaConvertSuccess) {
+        gSmLuaConvertSuccess = true;
+        behId = smlua_get_any_integer_mod_variable(behStr);
+    }
+
+    if (!gSmLuaConvertSuccess) {
+        LOG_LUA("Failed to place custom object, could not find behavior '%s'", behStr);
+        sCurrentCmd = CMD_NEXT;
+        return;
+    }
+
+    if (sCurrAreaIndex != -1 && ((CMD_GET(u8, 2) & val7) || CMD_GET(u8, 2) == 0x1F)) {
+        spawnInfo = alloc_only_pool_alloc(sLevelPool, sizeof(struct SpawnInfo));
+
+        spawnInfo->startPos[0] = CMD_GET(s16, 4);
+        spawnInfo->startPos[1] = CMD_GET(s16, 6);
+        spawnInfo->startPos[2] = CMD_GET(s16, 8);
+
+        spawnInfo->startAngle[0] = CMD_GET(s16, 10) * 0x8000 / 180;
+        spawnInfo->startAngle[1] = CMD_GET(s16, 12) * 0x8000 / 180;
+        spawnInfo->startAngle[2] = CMD_GET(s16, 14) * 0x8000 / 180;
+
+        spawnInfo->areaIndex = sCurrAreaIndex;
+        spawnInfo->activeAreaIndex = sCurrAreaIndex;
+
+        spawnInfo->behaviorArg = CMD_GET(u32, 16);
+
+        spawnInfo->behaviorScript = (BehaviorScript*)get_behavior_from_id(behId);
+        spawnInfo->unk18 = gLoadedGraphNodes[smlua_model_util_load_with_pool(modelId, sLevelPool)];
+        spawnInfo->next = gAreas[sCurrAreaIndex].objectSpawnInfos;
+
+        gAreas[sCurrAreaIndex].objectSpawnInfos = spawnInfo;
+        area_check_red_coin_or_secret(spawnInfo->behaviorScript, false);
+    }
+
+    sCurrentCmd = CMD_NEXT;
+}
+
+static void level_cmd_load_model_from_geo_ext(void) {
+    s16 modelSlot = CMD_GET(s16, 2);
+
+    const char* geoName = dynos_level_get_token(CMD_GET(u32, 4));
+    u32 modelId = smlua_model_util_get_id(geoName);
+
+    if (modelSlot < 256) {
+        smlua_model_util_load_with_pool_and_cache_id(modelId, sLevelPool, modelSlot);
+    }
+
+    sCurrentCmd = CMD_NEXT;
+}
+
+static void level_cmd_jump_area_ext(void) {
+    if (eval_script_area(CMD_GET(s32, 4))) {
+        sCurrentCmd = segmented_to_virtual(CMD_GET(void *, 8));
+    } else {
+        sCurrentCmd = CMD_NEXT;
+    }
 }
 
 static void (*LevelScriptJumpTable[])(void) = {
@@ -824,6 +1078,14 @@ static void (*LevelScriptJumpTable[])(void) = {
     /*3A*/ level_cmd_3A,
     /*3B*/ level_cmd_create_whirlpool,
     /*3C*/ level_cmd_get_or_set_var,
+    /*3D*/ level_cmd_advdemo,
+    /*3E*/ level_cmd_cleardemoptr,
+
+    // coop
+    /*3F*/ level_cmd_place_object_ext,
+    /*40*/ level_cmd_place_object_ext2,
+    /*41*/ level_cmd_load_model_from_geo_ext,
+    /*42*/ level_cmd_jump_area_ext,
 };
 
 struct LevelCommand *level_script_execute(struct LevelCommand *cmd) {
@@ -831,7 +1093,11 @@ struct LevelCommand *level_script_execute(struct LevelCommand *cmd) {
     sCurrentCmd = cmd;
 
     while (sScriptStatus == SCRIPT_RUNNING) {
+        sCurrentCmd = dynos_swap_cmd(sCurrentCmd);
+        void *dynosCurrCmd = (void *) sCurrentCmd;
         LevelScriptJumpTable[sCurrentCmd->type]();
+        void *dynosNextCmd = dynos_update_cmd(dynosCurrCmd);
+        if (dynosNextCmd) sCurrentCmd = dynosNextCmd;
     }
 
     profiler_log_thread5_time(LEVEL_SCRIPT_EXECUTE);
