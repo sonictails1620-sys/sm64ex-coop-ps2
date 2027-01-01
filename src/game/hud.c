@@ -1,3 +1,4 @@
+#include <stdbool.h>
 #include <PR/ultratypes.h>
 
 #include "sm64.h"
@@ -7,12 +8,19 @@
 #include "level_update.h"
 #include "camera.h"
 #include "print.h"
+#include "engine/surface_load.h"
 #include "ingame_menu.h"
 #include "hud.h"
 #include "segment2.h"
 #include "area.h"
 #include "save_file.h"
 #include "print.h"
+#include "pc/configfile.h"
+#include "pc/network/network.h"
+#include "pc/utils/misc.h"
+
+extern bool gDjuiInMainMenu;
+u8 gOverrideHideHud;
 
 /* @file hud.c
  * This file implements HUD rendering and power meter animations.
@@ -53,9 +61,33 @@ static struct PowerMeterHUD sPowerMeterHUD = {
 // when the power meter is hidden.
 s32 sPowerMeterVisibleTimer = 0;
 
-static struct UnusedHUDStruct sUnusedHUDValues = { 0x00, 0x0A, 0x00 };
+UNUSED static struct UnusedHUDStruct sUnusedHUDValues = { 0x00, 0x0A, 0x00 };
 
 static struct CameraHUD sCameraHUD = { CAM_STATUS_NONE };
+
+static u32 sPowerMeterPrevTimestamp;
+static f32 sPowerMeterPrevY;
+static Gfx *sPowerMeterDisplayListPos = NULL;
+static Mtx *sPowerMeterMtx = NULL;
+
+void patch_hud_before(void) {
+    if (sPowerMeterDisplayListPos != NULL) {
+        sPowerMeterPrevY = sPowerMeterHUD.y;
+        sPowerMeterPrevTimestamp = gGlobalTimer;
+        sPowerMeterDisplayListPos = NULL;
+        sPowerMeterMtx = NULL;
+    }
+}
+
+void patch_hud_interpolated(f32 delta) {
+    if (sPowerMeterDisplayListPos && sPowerMeterMtx) {
+        Mtx* mtx = sPowerMeterMtx;
+        f32 interpY = delta_interpolate_f32(sPowerMeterPrevY, (f32)sPowerMeterHUD.y, delta);
+        guTranslate(mtx, (f32) sPowerMeterHUD.x, interpY, 0);
+        gSPMatrix(sPowerMeterDisplayListPos, VIRTUAL_TO_PHYSICAL(mtx),
+              G_MTX_MODELVIEW | G_MTX_MUL | G_MTX_PUSH);
+    }
+}
 
 /**
  * Renders a rgba16 16x16 glyph texture from a table list.
@@ -116,7 +148,9 @@ void render_dl_power_meter(s16 numHealthWedges) {
         return;
     }
 
-    guTranslate(mtx, (f32) sPowerMeterHUD.x, (f32) sPowerMeterHUD.y, 0);
+    guTranslate(mtx, (f32) sPowerMeterHUD.x, sPowerMeterPrevY, 0);
+    sPowerMeterMtx = mtx;
+    sPowerMeterDisplayListPos = gDisplayListHead;
 
     gSPMatrix(gDisplayListHead++, VIRTUAL_TO_PHYSICAL(mtx++),
               G_MTX_MODELVIEW | G_MTX_MUL | G_MTX_PUSH);
@@ -171,6 +205,7 @@ static void animate_power_meter_deemphasizing(void) {
 
     if (sPowerMeterHUD.y >= 201) {
         sPowerMeterHUD.y = 200;
+        sPowerMeterPrevY = 200;
         sPowerMeterHUD.animation = POWER_METER_VISIBLE;
     }
 }
@@ -195,6 +230,7 @@ void handle_power_meter_actions(s16 numHealthWedges) {
     if (numHealthWedges < 8 && sPowerMeterStoredHealth == 8 && sPowerMeterHUD.animation == POWER_METER_HIDDEN) {
         sPowerMeterHUD.animation = POWER_METER_EMPHASIZED;
         sPowerMeterHUD.y = 166;
+        sPowerMeterPrevY = 166;
     }
 
     // Show power meter if health is full, has 8
@@ -216,6 +252,7 @@ void handle_power_meter_actions(s16 numHealthWedges) {
             || sPowerMeterHUD.animation == POWER_METER_EMPHASIZED) {
             sPowerMeterHUD.animation = POWER_METER_DEEMPHASIZING;
             sPowerMeterHUD.y = 166;
+            sPowerMeterPrevY = 166;
         }
         sPowerMeterVisibleTimer = 0;
     }
@@ -266,7 +303,12 @@ void render_hud_power_meter(void) {
  * Renders the amount of lives Mario has.
  */
 void render_hud_mario_lives(void) {
-    print_text(GFX_DIMENSIONS_RECT_FROM_LEFT_EDGE(22), HUD_TOP_Y, ","); // 'Mario Head' glyph
+#ifdef VERSION_JP
+    char* displayHead = ",";
+#else
+    char* displayHead = (gMarioStates[0].character) ? &gMarioStates[0].character->hudHead : ",";
+#endif
+    print_text(GFX_DIMENSIONS_RECT_FROM_LEFT_EDGE(22), HUD_TOP_Y, displayHead); // 'Mario Head' glyph
     print_text(GFX_DIMENSIONS_RECT_FROM_LEFT_EDGE(38), HUD_TOP_Y, "*"); // 'X' glyph
     print_text_fmt_int(GFX_DIMENSIONS_RECT_FROM_LEFT_EDGE(54), HUD_TOP_Y, "%d", gHudDisplay.lives);
 }
@@ -292,6 +334,9 @@ void render_hud_coins(void) {
  */
 void render_hud_stars(void) {
     s8 showX = 0;
+
+    // prevent star count from flashing outside of castle
+    if (gCurrCourseNum != COURSE_NONE) { gHudFlash = 0; }
 
     if (gHudFlash == 1 && gGlobalTimer & 0x08) {
         return;
@@ -392,7 +437,7 @@ void render_hud_camera_status(void) {
 
     switch (sCameraHUD.status & CAM_STATUS_MODE_GROUP) {
         case CAM_STATUS_MARIO:
-            render_hud_tex_lut(x + 16, y, (*cameraLUT)[GLYPH_CAM_MARIO_HEAD]);
+            render_hud_tex_lut(x + 16, y, (*cameraLUT)[(gMarioStates[0].character) ? gMarioStates[0].character->cameraHudHead : GLYPH_CAM_MARIO_HEAD]);
             break;
         case CAM_STATUS_LAKITU:
             render_hud_tex_lut(x + 16, y, (*cameraLUT)[GLYPH_CAM_LAKITU_HEAD]);
@@ -447,33 +492,50 @@ void render_hud(void) {
         create_dl_ortho_matrix();
 #endif
 
+        bool showHud = (configHUD && !gDjuiInMainMenu && !gOverrideHideHud);
+
         if (gCurrentArea != NULL && gCurrentArea->camera->mode == CAMERA_MODE_INSIDE_CANNON) {
             render_hud_cannon_reticle();
         }
 
-        if (hudDisplayFlags & HUD_DISPLAY_FLAG_LIVES) {
+        if (hudDisplayFlags & HUD_DISPLAY_FLAG_LIVES && showHud) {
             render_hud_mario_lives();
         }
 
-        if (hudDisplayFlags & HUD_DISPLAY_FLAG_COIN_COUNT) {
+        if (hudDisplayFlags & HUD_DISPLAY_FLAG_COIN_COUNT && showHud) {
             render_hud_coins();
         }
 
-        if (hudDisplayFlags & HUD_DISPLAY_FLAG_STAR_COUNT) {
+        if (hudDisplayFlags & HUD_DISPLAY_FLAG_STAR_COUNT && showHud) {
             render_hud_stars();
         }
 
-        if (hudDisplayFlags & HUD_DISPLAY_FLAG_KEYS) {
+        if (hudDisplayFlags & HUD_DISPLAY_FLAG_KEYS && showHud) {
             render_hud_keys();
         }
 
-        if (hudDisplayFlags & HUD_DISPLAY_FLAG_CAMERA_AND_POWER) {
+        if (hudDisplayFlags & HUD_DISPLAY_FLAG_CAMERA_AND_POWER && showHud) {
             render_hud_power_meter();
             render_hud_camera_status();
         }
 
-        if (hudDisplayFlags & HUD_DISPLAY_FLAG_TIMER) {
+        if (hudDisplayFlags & HUD_DISPLAY_FLAG_TIMER && showHud) {
             render_hud_timer();
         }
+
+        if (gSurfacePoolError & NOT_ENOUGH_ROOM_FOR_SURFACES)
+        {
+            print_text(10, 40, "SURFACE POOL FULL");
+        }
+
+        if (gSurfacePoolError & NOT_ENOUGH_ROOM_FOR_NODES)
+        {
+            print_text(10, 60, "SURFACE NODE POOL FULL");
+        }
+
+#if defined(LUA_PROFILER)
+        extern void lua_profiler_update_counters();
+        lua_profiler_update_counters();
+#endif
     }
 }

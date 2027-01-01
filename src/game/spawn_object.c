@@ -1,4 +1,5 @@
 #include <PR/ultratypes.h>
+#include <stdio.h>
 
 #include "audio/external.h"
 #include "engine/geo_layout.h"
@@ -12,6 +13,9 @@
 #include "object_list_processor.h"
 #include "spawn_object.h"
 #include "types.h"
+#include "pc/network/network.h"
+#include "pc/network/reservation_area.h"
+#include "pc/lua/smlua_hooks.h"
 
 /**
  * An unused linked list struct that seems to have been replaced by ObjectNode.
@@ -55,6 +59,7 @@ void unused_init_free_list(struct LinkedList *usedList, struct LinkedList **pFre
  */
 struct LinkedList *unused_try_allocate(struct LinkedList *destList,
                                        struct LinkedList *freeList) {
+    if (!destList || !freeList) { return NULL; }
     struct LinkedList *node = freeList->next;
 
     if (node != NULL) {
@@ -77,7 +82,12 @@ struct LinkedList *unused_try_allocate(struct LinkedList *destList,
  * freeList is empty.
  */
 struct Object *try_allocate_object(struct ObjectNode *destList, struct ObjectNode *freeList) {
-    struct ObjectNode *nextObj;
+    struct ObjectNode *nextObj = NULL;
+
+    if (destList == NULL || freeList == NULL) {
+        fprintf(stderr, "FATAL ERROR: Failed to try and allocate a object because either the destList %p or freeList %p was NULL!\n", destList, freeList);
+        return NULL;
+    }
 
     if ((nextObj = freeList->next) != NULL) {
         // Remove from free list
@@ -86,7 +96,11 @@ struct Object *try_allocate_object(struct ObjectNode *destList, struct ObjectNod
         // Insert at end of destination list
         nextObj->prev = destList->prev;
         nextObj->next = destList;
-        destList->prev->next = nextObj;
+        if (destList->prev != NULL) {
+            destList->prev->next = nextObj;
+        } else {
+            fprintf(stderr, "ERROR: The previous object in the destination list %p was NULL! Unexpected errors may occur.\n", destList);
+        }
         destList->prev = nextObj;
     } else {
         return NULL;
@@ -104,6 +118,7 @@ struct Object *try_allocate_object(struct ObjectNode *destList, struct ObjectNod
  * This function seems to have been replaced by deallocate_object.
  */
 void unused_deallocate(struct LinkedList *freeList, struct LinkedList *node) {
+    if (!node || !freeList) { return; }
     // Remove from doubly linked list
     node->next->prev = node->prev;
     node->prev->next = node->next;
@@ -117,6 +132,7 @@ void unused_deallocate(struct LinkedList *freeList, struct LinkedList *node) {
  * insert it at the beginning of the free list (singly linked).
  */
 static void deallocate_object(struct ObjectNode *freeList, struct ObjectNode *obj) {
+    if (!obj || !freeList) { return; }
     // Remove from object list
     obj->next->prev = obj->prev;
     obj->prev->next = obj->next;
@@ -130,7 +146,6 @@ static void deallocate_object(struct ObjectNode *freeList, struct ObjectNode *ob
  * Add every object in the pool to the free object list.
  */
 void init_free_object_list(void) {
-    s32 i;
     s32 poolLength = OBJECT_POOL_CAPACITY;
 
     // Add the first object in the pool to the free list
@@ -138,7 +153,7 @@ void init_free_object_list(void) {
     gFreeObjectList.next = (struct ObjectNode *) obj;
 
     // Link each object in the pool to the following object
-    for (i = 0; i < poolLength - 1; i++) {
+    for (s32 i = 0; i < poolLength - 1; i++) {
         obj->header.next = &(obj + 1)->header;
         obj++;
     }
@@ -151,19 +166,18 @@ void init_free_object_list(void) {
  * Clear each object list, without adding the objects back to the free list.
  */
 void clear_object_lists(struct ObjectNode *objLists) {
-    s32 i;
-
-    for (i = 0; i < NUM_OBJ_LISTS; i++) {
+    if (!objLists) { return; }
+    for (s32 i = 0; i < NUM_OBJ_LISTS; i++) {
         objLists[i].next = &objLists[i];
         objLists[i].prev = &objLists[i];
     }
 }
 
 /**
- * This function looks broken, but it appears to attempt to delete the leaf
- * graph nodes under obj and obj's siblings.
+ * Delete the leaf graph nodes under obj and obj's siblings.
  */
 static void unused_delete_leaf_nodes(struct Object *obj) {
+    if (!obj) { return; }
     struct Object *children;
     struct Object *sibling;
     struct Object *obj0 = obj;
@@ -175,8 +189,7 @@ static void unused_delete_leaf_nodes(struct Object *obj) {
         mark_obj_for_deletion(obj);
     }
 
-    // Probably meant to be !=
-    while ((sibling = (struct Object *) obj->header.gfx.node.next) == obj0) {
+    while ((sibling = (struct Object *) obj->header.gfx.node.next) != obj0) {
         unused_delete_leaf_nodes(sibling);
         obj = (struct Object *) sibling->header.gfx.node.next;
     }
@@ -186,16 +199,38 @@ static void unused_delete_leaf_nodes(struct Object *obj) {
  * Free the given object.
  */
 void unload_object(struct Object *obj) {
+    if (!obj) { return; }
     obj->activeFlags = ACTIVE_FLAG_DEACTIVATED;
     obj->prevObj = NULL;
 
     obj->header.gfx.throwMatrix = NULL;
-    func_803206F8(obj->header.gfx.cameraToObject);
+    stop_sounds_from_source(obj->header.gfx.cameraToObject);
     geo_remove_child(&obj->header.gfx.node);
     geo_add_child(&gObjParentGraphNode, &obj->header.gfx.node);
 
     obj->header.gfx.node.flags &= ~GRAPH_RENDER_BILLBOARD;
+    obj->header.gfx.node.flags &= ~GRAPH_RENDER_CYLBOARD;
     obj->header.gfx.node.flags &= ~GRAPH_RENDER_ACTIVE;
+
+    struct SyncObject* so = sync_object_get(obj->oSyncID);
+    if (so && gNetworkType != NT_NONE) {
+        if (so->syncDeathEvent) {
+            network_send_object(obj);
+        } else if (gNetworkType == NT_SERVER) {
+            reservation_area_release(gNetworkPlayerLocal, obj->oSyncID);
+        } else {
+            network_send_reservation_release(obj->oSyncID);
+        }
+
+        // forget sync object
+        if ((obj == so->o) && (obj->behavior == so->behavior)) {
+            sync_object_forget(so->id);
+        }
+
+        smlua_call_event_hooks_object_param(HOOK_ON_SYNC_OBJECT_UNLOAD, obj);
+    }
+
+    smlua_call_event_hooks_object_param(HOOK_ON_OBJECT_UNLOAD, obj);
 
     deallocate_object(&gFreeObjectList, &obj->header);
 }
@@ -206,7 +241,7 @@ void unload_object(struct Object *obj) {
  * infinite loop.
  */
 struct Object *allocate_object(struct ObjectNode *objList) {
-    s32 i;
+    if (!objList) { return NULL; }
     struct Object *obj = try_allocate_object(objList, &gFreeObjectList);
 
     // The object list is full if the newly created pointer is NULL.
@@ -219,8 +254,7 @@ struct Object *allocate_object(struct ObjectNode *objList) {
         // If no unimportant object exists, then the object pool is exhausted.
         if (unimportantObj == NULL) {
             // We've met with a terrible fate.
-            while (TRUE) {
-            }
+            return NULL;
         } else {
             // If an unimportant object does exist, unload it and take its slot.
             unload_object(unimportantObj);
@@ -242,15 +276,10 @@ struct Object *allocate_object(struct ObjectNode *objList) {
     obj->collidedObjInteractTypes = 0;
     obj->numCollidedObjs = 0;
 
-#if IS_64_BIT
-    for (i = 0; i < 0x50; i++) {
+    for (s32 i = 0; i < 0x50; i++) {
         obj->rawData.asS32[i] = 0;
         obj->ptrData.asVoidPtr[i] = NULL;
     }
-#else
-    // -O2 needs everything until = on the same line
-    for (i = 0; i < 0x50; i++) obj->rawData.asS32[i] = 0;
-#endif
 
     obj->unused1 = 0;
     obj->bhvStackIndex = 0;
@@ -261,7 +290,7 @@ struct Object *allocate_object(struct ObjectNode *objList) {
     obj->hurtboxRadius = 0.0f;
     obj->hurtboxHeight = 0.0f;
     obj->hitboxDownOffset = 0.0f;
-    obj->unused2 = 0;
+    obj->heldByPlayerIndex = 0;
 
     obj->platform = NULL;
     obj->collisionData = NULL;
@@ -290,6 +319,17 @@ struct Object *allocate_object(struct ObjectNode *objList) {
     obj->header.gfx.pos[2] = -10000.0f;
     obj->header.gfx.throwMatrix = NULL;
 
+    obj->coopFlags = 0;
+    obj->hookRender = 0;
+
+    obj->areaTimerType = AREA_TIMER_TYPE_NONE;
+    obj->areaTimer = 0;
+    obj->areaTimerDuration = 0;
+    obj->areaTimerRunOnceCallback = NULL;
+    obj->setHome = FALSE;
+
+    obj->usingObj = NULL;
+
     return obj;
 }
 
@@ -297,6 +337,7 @@ struct Object *allocate_object(struct ObjectNode *objList) {
  * If the object is close to being on the floor, move it to be exactly on the floor.
  */
 static void snap_object_to_floor(struct Object *obj) {
+    if (!obj) { return; }
     struct Surface *surface;
 
     obj->oFloorHeight = find_floor(obj->oPosX, obj->oPosY, obj->oPosZ, &surface);
@@ -311,23 +352,27 @@ static void snap_object_to_floor(struct Object *obj) {
  * Spawn an object at the origin with the behavior script at virtual address bhvScript.
  */
 struct Object *create_object(const BehaviorScript *bhvScript) {
-    s32 objListIndex;
-    struct Object *obj;
-    struct ObjectNode *objList;
-    const BehaviorScript *behavior = bhvScript;
+    if (!bhvScript) { return NULL; }
+    s32 objListIndex = OBJ_LIST_DEFAULT;
+    bool luaBehavior = smlua_is_behavior_hooked(bhvScript);
+    const BehaviorScript *behavior = smlua_override_behavior(bhvScript);
 
     // If the first behavior script command is "begin <object list>", then
     // extract the object list from it
-    if ((bhvScript[0] >> 24) == 0) {
-        objListIndex = (bhvScript[0] >> 16) & 0xFFFF;
-    } else {
-        objListIndex = OBJ_LIST_DEFAULT;
+    if ((behavior[0] >> 24) == 0) {
+        objListIndex = (behavior[0] >> 16) & 0xFFFF;
     }
 
-    objList = &gObjectLists[objListIndex];
-    obj = allocate_object(objList);
+    if (objListIndex >= NUM_OBJ_LISTS) {
+        fprintf(stderr, "Failed to create object with non-existent object list index %i with behavior script %p.\n", objListIndex, bhvScript);
+        return NULL;
+    }
 
-    obj->curBhvCommand = bhvScript;
+    struct ObjectNode *objList = &gObjectLists[objListIndex];
+    struct Object *obj = allocate_object(objList);
+    if (obj == NULL) { return NULL; }
+
+    obj->curBhvCommand = luaBehavior ? bhvScript : behavior;
     obj->behavior = behavior;
 
     if (objListIndex == OBJ_LIST_UNIMPORTANT) {
@@ -356,6 +401,7 @@ struct Object *create_object(const BehaviorScript *bhvScript) {
  * Mark an object to be unloaded at the end of the frame.
  */
 void mark_obj_for_deletion(struct Object *obj) {
+    if (!obj) { return; }
     //! Same issue as obj_mark_for_deletion
     obj->activeFlags = ACTIVE_FLAG_DEACTIVATED;
 }

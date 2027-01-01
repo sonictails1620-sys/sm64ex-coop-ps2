@@ -12,6 +12,7 @@
 #include "engine/math_util.h"
 #include "engine/surface_collision.h"
 #include "game_init.h"
+#include "hardcoded.h"
 #include "helper_macros.h"
 #include "ingame_menu.h"
 #include "interaction.h"
@@ -26,14 +27,26 @@
 #include "rendering_graph_node.h"
 #include "spawn_object.h"
 #include "spawn_sound.h"
+#include "pc/network/network.h"
+#include "pc/lua/smlua_hooks.h"
 
-s8 D_8032F0A0[] = { 0xF8, 0x08, 0xFC, 0x04 };
+u8 (*gContinueDialogFunction)(void) = NULL;
+struct Object* gContinueDialogFunctionObject = NULL;
+
+s8 D_8032F0A0[] = { -8, 8, -4, 4 };
 s16 D_8032F0A4[] = { 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80 };
 static s8 sLevelsWithRooms[] = { LEVEL_BBH, LEVEL_CASTLE, LEVEL_HMC, -1 };
 
-static s32 clear_move_flag(u32 *, s32);
-
 #define o gCurrentObject
+
+s32 clear_move_flag(u32 *bitSet, s32 flag) {
+    if (*bitSet & flag) {
+        *bitSet &= flag ^ 0xFFFFFFFF;
+        return TRUE;
+    } else {
+        return FALSE;
+    }
+}
 
 Gfx *geo_update_projectile_pos_from_parent(s32 callContext, UNUSED struct GraphNode *node, Mat4 mtx) {
     Mat4 sp20;
@@ -70,6 +83,7 @@ Gfx *geo_update_layer_transparency(s32 callContext, struct GraphNode *node, UNUS
 
         objectOpacity = objectGraphNode->oOpacity;
         dlStart = alloc_display_list(sizeof(Gfx) * 3);
+        if (dlStart == NULL) { return NULL; }
 
         dlHead = dlStart;
 
@@ -105,7 +119,7 @@ Gfx *geo_update_layer_transparency(s32 callContext, struct GraphNode *node, UNUS
                 }
             }
 #else // gDebugInfo accesses were removed in all non-JP versions.
-            if (objectOpacity == 0 && segmented_to_virtual(bhvBowser) == objectGraphNode->behavior) {
+            if (objectOpacity == 0 && segmented_to_virtual(smlua_override_behavior(bhvBowser)) == objectGraphNode->behavior) {
                 objectGraphNode->oAnimState = 2;
             }
             // the debug info check was removed in US. so we need to
@@ -184,15 +198,38 @@ Gfx *geo_switch_area(s32 callContext, struct GraphNode *node) {
             gFindFloorIncludeSurfaceIntangible = TRUE;
 
             find_floor(gMarioObject->oPosX, gMarioObject->oPosY, gMarioObject->oPosZ, &sp20);
-
             if (sp20) {
                 gMarioCurrentRoom = sp20->room;
+                gMarioStates[0].currentRoom = gMarioCurrentRoom;
                 sp26 = sp20->room - 1;
                 print_debug_top_down_objectinfo("areainfo %d", sp20->room);
 
                 if (sp26 >= 0) {
                     switchCase->selectedCase = sp26;
                 }
+            }
+
+            // display both sides of door
+            gDoorCurrentRoom = 0;
+            for (s32 i = 0; i < MAX_PLAYERS; i++) {
+                struct MarioState* m = &gMarioStates[i];
+                if (!is_player_active(m)) { continue; }
+
+                struct Object* door = m->interactObj;
+                if (door == NULL) { continue; }
+                if (door->oInteractType != INTERACT_DOOR) { continue; }
+                if (door->oAction == 0) { continue; }
+                if (gDoorAdjacentRooms[door->oDoorUnkF8][0] != gMarioCurrentRoom && gDoorAdjacentRooms[door->oDoorUnkF8][1] != gMarioCurrentRoom) { continue; }
+
+                find_floor(door->oHomeX, door->oHomeY, door->oHomeZ, &sp20);
+                if (!sp20) { continue; }
+
+                sp26 = sp20->room - 1;
+                if (sp26 == 0) { continue; }
+
+                gDoorCurrentRoom = sp20->room;
+                switchCase->selectedCase = sp26;
+                break;
             }
         }
     } else {
@@ -202,12 +239,18 @@ Gfx *geo_switch_area(s32 callContext, struct GraphNode *node) {
     return NULL;
 }
 
-void obj_update_pos_from_parent_transformation(Mat4 a0, struct Object *a1) {
-    f32 spC, sp8, sp4;
+Gfx *geo_choose_area_ext(UNUSED s32 callContext, struct GraphNode *node, UNUSED Mat4 mtx) {
+    struct GraphNodeSwitchCase *switchCase;
+    switchCase = (struct GraphNodeSwitchCase *) node;
+    switchCase->selectedCase = sWarpDest.areaIdx-1;
+    return NULL;
+}
 
-    spC = a1->oParentRelativePosX;
-    sp8 = a1->oParentRelativePosY;
-    sp4 = a1->oParentRelativePosZ;
+void obj_update_pos_from_parent_transformation(Mat4 a0, struct Object *a1) {
+    if (a1 == NULL) { return; }
+    f32 spC = a1->oParentRelativePosX;
+    f32 sp8 = a1->oParentRelativePosY;
+    f32 sp4 = a1->oParentRelativePosZ;
 
     a1->oPosX = spC * a0[0][0] + sp8 * a0[1][0] + sp4 * a0[2][0] + a0[3][0];
     a1->oPosY = spC * a0[0][1] + sp8 * a0[1][1] + sp4 * a0[2][1] + a0[3][1];
@@ -215,6 +258,7 @@ void obj_update_pos_from_parent_transformation(Mat4 a0, struct Object *a1) {
 }
 
 void obj_apply_scale_to_matrix(struct Object *obj, Mat4 dst, Mat4 src) {
+    if (obj == NULL) { return; }
     dst[0][0] = src[0][0] * obj->header.gfx.scale[0];
     dst[1][0] = src[1][0] * obj->header.gfx.scale[1];
     dst[2][0] = src[2][0] * obj->header.gfx.scale[2];
@@ -266,27 +310,31 @@ void create_transformation_from_matrices(Mat4 a0, Mat4 a1, Mat4 a2) {
 }
 
 void obj_set_held_state(struct Object *obj, const BehaviorScript *heldBehavior) {
+    if (obj == NULL) { return; }
     obj->parentObj = o;
 
     if (obj->oFlags & OBJ_FLAG_HOLDABLE) {
-        if (heldBehavior == bhvCarrySomething3) {
+        if (heldBehavior == smlua_override_behavior(bhvCarrySomething3)) {
             obj->oHeldState = HELD_HELD;
         }
 
-        if (heldBehavior == bhvCarrySomething5) {
+        if (heldBehavior == smlua_override_behavior(bhvCarrySomething5)) {
             obj->oHeldState = HELD_THROWN;
+            obj->heldByPlayerIndex = 0;
         }
 
-        if (heldBehavior == bhvCarrySomething4) {
+        if (heldBehavior == smlua_override_behavior(bhvCarrySomething4)) {
             obj->oHeldState = HELD_DROPPED;
+            obj->heldByPlayerIndex = 0;
         }
     } else {
-        obj->curBhvCommand = segmented_to_virtual(heldBehavior);
+        obj->curBhvCommand = segmented_to_virtual(smlua_override_behavior(heldBehavior));
         obj->bhvStackIndex = 0;
     }
 }
 
 f32 lateral_dist_between_objects(struct Object *obj1, struct Object *obj2) {
+    if (obj1 == NULL || obj2 == NULL) { return 0; }
     f32 dx = obj1->oPosX - obj2->oPosX;
     f32 dz = obj1->oPosZ - obj2->oPosZ;
 
@@ -294,9 +342,19 @@ f32 lateral_dist_between_objects(struct Object *obj1, struct Object *obj2) {
 }
 
 f32 dist_between_objects(struct Object *obj1, struct Object *obj2) {
+    if (obj1 == NULL || obj2 == NULL) { return 0; }
     f32 dx = obj1->oPosX - obj2->oPosX;
     f32 dy = obj1->oPosY - obj2->oPosY;
     f32 dz = obj1->oPosZ - obj2->oPosZ;
+
+    return sqrtf(dx * dx + dy * dy + dz * dz);
+}
+
+f32 dist_between_object_and_point(struct Object *obj, f32 pointX, f32 pointY, f32 pointZ) {
+    if (obj == NULL) { return 0; }
+    f32 dx = (f32)obj->oPosX - pointX;
+    f32 dy = (f32)obj->oPosY - pointY;
+    f32 dz = (f32)obj->oPosZ - pointZ;
 
     return sqrtf(dx * dx + dy * dy + dz * dz);
 }
@@ -310,6 +368,7 @@ void cur_obj_forward_vel_approach_upward(f32 target, f32 increment) {
 }
 
 s32 approach_f32_signed(f32 *value, f32 target, f32 increment) {
+    if (value == NULL) { return 0; }
     s32 reachedTarget = FALSE;
 
     *value += increment;
@@ -383,20 +442,49 @@ s32 cur_obj_rotate_yaw_toward(s16 target, s16 increment) {
 }
 
 s16 obj_angle_to_object(struct Object *obj1, struct Object *obj2) {
+    if (obj1 == NULL || obj2 == NULL) { return 0; }
+
     f32 z1, x1, z2, x2;
     s16 angle;
 
-    z1 = obj1->oPosZ; z2 = obj2->oPosZ; //ordering of instructions..
+    z1 = obj1->oPosZ; z2 = obj2->oPosZ; // ordering of instructions..
     x1 = obj1->oPosX; x2 = obj2->oPosX;
 
     angle = atan2s(z2 - z1, x2 - x1);
     return angle;
 }
 
+s16 obj_pitch_to_object(struct Object* obj, struct Object* target) {
+    if (obj == NULL) { return 0; }
+    f32 a, b, c, d;
+    a = target->oPosX - obj->oPosX;
+    c = target->oPosZ - obj->oPosZ;
+    a = sqrtf(a * a + c * c);
+
+    b = -obj->oPosY;
+    d = -target->oPosY;
+
+    return atan2s(a, d - b);
+}
+
+s16 obj_angle_to_point(struct Object *obj, f32 pointX, f32 pointZ) {
+    if (obj == NULL) { return 0; }
+    f32 z1, x1, z2, x2;
+    s16 angle;
+
+    z1 = obj->oPosZ; z2 = pointZ; //ordering of instructions..
+    x1 = obj->oPosX; x2 = pointX;
+
+    angle = atan2s(z2 - z1, x2 - x1);
+    return angle;
+}
+
 s16 obj_turn_toward_object(struct Object *obj, struct Object *target, s16 angleIndex, s16 turnAmount) {
+    if (obj == NULL || target == NULL) { return 0; }
     f32 a, b, c, d;
     UNUSED s32 unused;
-    s16 targetAngle, startAngle;
+    s16 targetAngle = 0;
+    s16 startAngle = 0;
 
     switch (angleIndex) {
         case O_MOVE_ANGLE_PITCH_INDEX:
@@ -428,18 +516,21 @@ s16 obj_turn_toward_object(struct Object *obj, struct Object *target, s16 angleI
 }
 
 void obj_set_parent_relative_pos(struct Object *obj, s16 relX, s16 relY, s16 relZ) {
+    if (obj == NULL) { return; }
     obj->oParentRelativePosX = relX;
     obj->oParentRelativePosY = relY;
     obj->oParentRelativePosZ = relZ;
 }
 
 void obj_set_pos(struct Object *obj, s16 x, s16 y, s16 z) {
+    if (obj == NULL) { return; }
     obj->oPosX = x;
     obj->oPosY = y;
     obj->oPosZ = z;
 }
 
 void obj_set_angle(struct Object *obj, s16 pitch, s16 yaw, s16 roll) {
+    if (obj == NULL) { return; }
     obj->oFaceAnglePitch = pitch;
     obj->oFaceAngleYaw = yaw;
     obj->oFaceAngleRoll = roll;
@@ -457,6 +548,7 @@ struct Object *spawn_object_abs_with_rot(struct Object *parent, s16 uselessArg, 
                                          s16 x, s16 y, s16 z, s16 rx, s16 ry, s16 rz) {
     // 'uselessArg' is unused in the function spawn_object_at_origin()
     struct Object *newObj = spawn_object_at_origin(parent, uselessArg, model, behavior);
+    if (newObj == NULL) { return NULL; }
     obj_set_pos(newObj, x, y, z);
     obj_set_angle(newObj, rx, ry, rz);
 
@@ -471,6 +563,7 @@ struct Object *spawn_object_abs_with_rot(struct Object *parent, s16 uselessArg, 
 struct Object *spawn_object_rel_with_rot(struct Object *parent, u32 model, const BehaviorScript *behavior,
                                          s16 xOff, s16 yOff, s16 zOff, s16 rx, s16 ry, UNUSED s16 rz) {
     struct Object *newObj = spawn_object_at_origin(parent, 0, model, behavior);
+    if (newObj == NULL) { return NULL; }
     newObj->oFlags |= OBJ_FLAG_TRANSFORM_RELATIVE_TO_PARENT;
     obj_set_parent_relative_pos(newObj, xOff, yOff, zOff);
     obj_set_angle(newObj, rx, ry, zOff); // Nice typo you got there Nintendo.
@@ -480,6 +573,7 @@ struct Object *spawn_object_rel_with_rot(struct Object *parent, u32 model, const
 
 struct Object *spawn_obj_with_transform_flags(struct Object *sp20, s32 model, const BehaviorScript *sp28) {
     struct Object *sp1C = spawn_object(sp20, model, sp28);
+    if (sp1C == NULL) { return NULL; }
     sp1C->oFlags |= OBJ_FLAG_0020 | OBJ_FLAG_SET_THROW_MATRIX_FROM_TRANSFORM;
     return sp1C;
 }
@@ -487,6 +581,7 @@ struct Object *spawn_obj_with_transform_flags(struct Object *sp20, s32 model, co
 struct Object *spawn_water_droplet(struct Object *parent, struct WaterDropletParams *params) {
     f32 randomScale;
     struct Object *newObj = spawn_object(parent, params->model, params->behavior);
+    if (newObj == NULL) { return NULL; }
 
     if (params->flags & WATER_DROPLET_FLAG_RAND_ANGLE) {
         newObj->oMoveAngleYaw = random_u16();
@@ -530,10 +625,12 @@ struct Object *spawn_object_at_origin(struct Object *parent, UNUSED s32 unusedAr
 
     behaviorAddr = segmented_to_virtual(behavior);
     obj = create_object(behaviorAddr);
+    if (obj == NULL) { return NULL; }
 
     obj->parentObj = parent;
-    obj->header.gfx.unk18 = parent->header.gfx.unk18;
-    obj->header.gfx.unk19 = parent->header.gfx.unk18;
+    obj->header.gfx.areaIndex = parent->header.gfx.areaIndex;
+    obj->header.gfx.activeAreaIndex = parent->header.gfx.areaIndex;
+    obj->globalPlayerIndex = 0;
 
     geo_obj_init((struct GraphNodeObject *) &obj->header.gfx, gLoadedGraphNodes[model], gVec3fZero,
                  gVec3sZero);
@@ -542,9 +639,9 @@ struct Object *spawn_object_at_origin(struct Object *parent, UNUSED s32 unusedAr
 }
 
 struct Object *spawn_object(struct Object *parent, s32 model, const BehaviorScript *behavior) {
-    struct Object *obj;
+    struct Object *obj = spawn_object_at_origin(parent, 0, model, behavior);
+    if (obj == NULL) { return NULL; }
 
-    obj = spawn_object_at_origin(parent, 0, model, behavior);
     obj_copy_pos_and_angle(obj, parent);
 
     return obj;
@@ -556,6 +653,7 @@ struct Object *try_to_spawn_object(s16 offsetY, f32 scale, struct Object *parent
 
     if (gFreeObjectList.next != NULL) {
         obj = spawn_object(parent, model, behavior);
+        if (obj == NULL) { return NULL; }
         obj->oPosY += offsetY;
         obj_scale(obj, scale);
         return obj;
@@ -565,16 +663,16 @@ struct Object *try_to_spawn_object(s16 offsetY, f32 scale, struct Object *parent
 }
 
 struct Object *spawn_object_with_scale(struct Object *parent, s32 model, const BehaviorScript *behavior, f32 scale) {
-    struct Object *obj;
+    struct Object *obj = spawn_object_at_origin(parent, 0, model, behavior);
+    if (obj == NULL) { return NULL; }
 
-    obj = spawn_object_at_origin(parent, 0, model, behavior);
     obj_copy_pos_and_angle(obj, parent);
     obj_scale(obj, scale);
 
     return obj;
 }
 
-static void obj_build_relative_transform(struct Object *obj) {
+void obj_build_relative_transform(struct Object *obj) {
     obj_build_transform_from_pos_and_angle(obj, O_PARENT_RELATIVE_POS_INDEX, O_FACE_ANGLE_INDEX);
     obj_translate_local(obj, O_POS_INDEX, O_PARENT_RELATIVE_POS_INDEX);
 }
@@ -582,6 +680,7 @@ static void obj_build_relative_transform(struct Object *obj) {
 struct Object *spawn_object_relative(s16 behaviorParam, s16 relativePosX, s16 relativePosY, s16 relativePosZ,
                                      struct Object *parent, s32 model, const BehaviorScript *behavior) {
     struct Object *obj = spawn_object_at_origin(parent, 0, model, behavior);
+    if (obj == NULL) { return NULL; }
 
     obj_copy_pos_and_angle(obj, parent);
     obj_set_parent_relative_pos(obj, relativePosX, relativePosY, relativePosZ);
@@ -596,10 +695,9 @@ struct Object *spawn_object_relative(s16 behaviorParam, s16 relativePosX, s16 re
 struct Object *spawn_object_relative_with_scale(s16 behaviorParam, s16 relativePosX, s16 relativePosY,
                                                 s16 relativePosZ, f32 scale, struct Object *parent,
                                                 s32 model, const BehaviorScript *behavior) {
-    struct Object *obj;
-
-    obj = spawn_object_relative(behaviorParam, relativePosX, relativePosY, relativePosZ, parent, model,
-                                behavior);
+    struct Object *obj = spawn_object_relative(behaviorParam, relativePosX, relativePosY, relativePosZ,
+                                               parent, model, behavior);
+    if (obj == NULL) { return NULL; }
     obj_scale(obj, scale);
 
     return obj;
@@ -678,11 +776,10 @@ void linear_mtxf_transpose_mul_vec3f(Mat4 m, Vec3f dst, Vec3f v) {
 }
 
 void obj_apply_scale_to_transform(struct Object *obj) {
-    f32 scaleX, scaleY, scaleZ;
-
-    scaleX = obj->header.gfx.scale[0];
-    scaleY = obj->header.gfx.scale[1];
-    scaleZ = obj->header.gfx.scale[2];
+    if (obj == NULL) { return; }
+    f32 scaleX = obj->header.gfx.scale[0];
+    f32 scaleY = obj->header.gfx.scale[1];
+    f32 scaleZ = obj->header.gfx.scale[2];
 
     obj->transform[0][0] *= scaleX;
     obj->transform[0][1] *= scaleX;
@@ -698,18 +795,21 @@ void obj_apply_scale_to_transform(struct Object *obj) {
 }
 
 void obj_copy_scale(struct Object *dst, struct Object *src) {
+    if (dst == NULL || src == NULL) { return; }
     dst->header.gfx.scale[0] = src->header.gfx.scale[0];
     dst->header.gfx.scale[1] = src->header.gfx.scale[1];
     dst->header.gfx.scale[2] = src->header.gfx.scale[2];
 }
 
 void obj_scale_xyz(struct Object *obj, f32 xScale, f32 yScale, f32 zScale) {
+    if (obj == NULL) { return; }
     obj->header.gfx.scale[0] = xScale;
     obj->header.gfx.scale[1] = yScale;
     obj->header.gfx.scale[2] = zScale;
 }
 
 void obj_scale(struct Object *obj, f32 scale) {
+    if (obj == NULL) { return; }
     obj->header.gfx.scale[0] = scale;
     obj->header.gfx.scale[1] = scale;
     obj->header.gfx.scale[2] = scale;
@@ -723,31 +823,40 @@ void cur_obj_scale(f32 scale) {
 
 void cur_obj_init_animation(s32 animIndex) {
     struct Animation **anims = o->oAnimations;
-    geo_obj_init_animation(&o->header.gfx, &anims[animIndex]);
+    if (anims != NULL) {
+        geo_obj_init_animation(&o->header.gfx, &anims[animIndex]);
+    }
 }
-
 
 void cur_obj_init_animation_with_sound(s32 animIndex) {
     struct Animation **anims = o->oAnimations;
-    geo_obj_init_animation(&o->header.gfx, &anims[animIndex]);
+    if (anims != NULL) {
+        geo_obj_init_animation(&o->header.gfx, &anims[animIndex]);
+    }
     o->oSoundStateID = animIndex;
 }
 
 void cur_obj_init_animation_with_accel_and_sound(s32 animIndex, f32 accel) {
     struct Animation **anims = o->oAnimations;
-    s32 animAccel = (s32)(accel * 65536.0f);
-    geo_obj_init_animation_accel(&o->header.gfx, &anims[animIndex], animAccel);
+    if (anims != NULL) {
+        s32 animAccel = (s32)(accel * 65536.0f);
+        geo_obj_init_animation_accel(&o->header.gfx, &anims[animIndex], animAccel);
+    }
     o->oSoundStateID = animIndex;
 }
 
 void obj_init_animation_with_sound(struct Object *obj, const struct Animation * const* animations, s32 animIndex) {
+    if (obj == NULL) { return; }
     struct Animation **anims = (struct Animation **)animations;
     obj->oAnimations = (struct Animation **)animations;
-    geo_obj_init_animation(&obj->header.gfx, &anims[animIndex]);
+    if (anims != NULL) {
+        geo_obj_init_animation(&obj->header.gfx, &anims[animIndex]);
+    }
     obj->oSoundStateID = animIndex;
 }
 
 void cur_obj_enable_rendering_and_become_tangible(struct Object *obj) {
+    if (obj == NULL) { return; }
     obj->header.gfx.node.flags |= GRAPH_RENDER_ACTIVE;
     obj->oIntangibleTimer = 0;
 }
@@ -757,6 +866,7 @@ void cur_obj_enable_rendering(void) {
 }
 
 void cur_obj_disable_rendering_and_become_intangible(struct Object *obj) {
+    if (obj == NULL) { return; }
     obj->header.gfx.node.flags &= ~GRAPH_RENDER_ACTIVE;
     obj->oIntangibleTimer = -1;
 }
@@ -774,6 +884,7 @@ void cur_obj_hide(void) {
 }
 
 void cur_obj_set_pos_relative(struct Object *other, f32 dleft, f32 dy, f32 dforward) {
+    if (other == NULL) { return; }
     f32 facingZ = coss(other->oMoveAngleYaw);
     f32 facingX = sins(other->oMoveAngleYaw);
 
@@ -799,13 +910,14 @@ void cur_obj_unused_init_on_floor(void) {
     cur_obj_enable_rendering();
 
     o->oPosY = find_floor_height(o->oPosX, o->oPosY, o->oPosZ);
-    if (o->oPosY < -10000.0f) {
+    if (o->oPosY < gLevelValues.floorLowerLimitMisc) {
         cur_obj_set_pos_relative_to_parent(0, 0, -70);
         o->oPosY = find_floor_height(o->oPosX, o->oPosY, o->oPosZ);
     }
 }
 
 void obj_set_face_angle_to_move_angle(struct Object *obj) {
+    if (obj == NULL) { return; }
     obj->oFaceAnglePitch = obj->oMoveAnglePitch;
     obj->oFaceAngleYaw = obj->oMoveAngleYaw;
     obj->oFaceAngleRoll = obj->oMoveAngleRoll;
@@ -846,7 +958,33 @@ f32 cur_obj_dist_to_nearest_object_with_behavior(const BehaviorScript *behavior)
     return dist;
 }
 
+struct Object* cur_obj_find_nearest_pole(void) {
+    struct Object* closestObj = NULL;
+    struct Object* obj;
+    struct ObjectNode* listHead;
+    f32 minDist = 0x20000;
+
+    listHead = &gObjectLists[OBJ_LIST_POLELIKE];
+    obj = (struct Object*) listHead->next;
+
+    while (obj != (struct Object*) listHead) {
+        if (obj->oInteractType & INTERACT_POLE) {
+            if (obj->activeFlags != ACTIVE_FLAG_DEACTIVATED && obj != o) {
+                f32 objDist = dist_between_objects(o, obj);
+                if (objDist < minDist) {
+                    closestObj = obj;
+                    minDist = objDist;
+                }
+            }
+        }
+        obj = (struct Object*) obj->header.next;
+    }
+
+    return closestObj;
+}
+
 struct Object *cur_obj_find_nearest_object_with_behavior(const BehaviorScript *behavior, f32 *dist) {
+    behavior = smlua_override_behavior(behavior);
     uintptr_t *behaviorAddr = segmented_to_virtual(behavior);
     struct Object *closestObj = NULL;
     struct Object *obj;
@@ -871,6 +1009,31 @@ struct Object *cur_obj_find_nearest_object_with_behavior(const BehaviorScript *b
 
     *dist = minDist;
     return closestObj;
+}
+
+u16 cur_obj_count_objects_with_behavior(const BehaviorScript* behavior, f32 dist) {
+    behavior = smlua_override_behavior(behavior);
+    u16 numObjs = 0;
+    uintptr_t* behaviorAddr = segmented_to_virtual(behavior);
+    struct Object* obj;
+    struct ObjectNode* listHead;
+
+    listHead = &gObjectLists[get_object_list_from_behavior(behaviorAddr)];
+    obj = (struct Object*)listHead->next;
+
+    while (obj != (struct Object*)listHead) {
+        if (obj->behavior == behaviorAddr) {
+            if (obj->activeFlags != ACTIVE_FLAG_DEACTIVATED && obj != o) {
+                f32 objDist = dist_between_objects(o, obj);
+                if (objDist < dist) {
+                    numObjs++;
+                }
+            }
+        }
+        obj = (struct Object*)obj->header.next;
+    }
+
+    return numObjs;
 }
 
 struct Object *find_unimportant_object(void) {
@@ -914,7 +1077,25 @@ s32 count_objects_with_behavior(const BehaviorScript *behavior) {
     return count;
 }
 
+struct Object *find_object_with_behavior(const BehaviorScript *behavior) {
+    behavior = smlua_override_behavior(behavior);
+    uintptr_t *behaviorAddr = segmented_to_virtual(behavior);
+    struct ObjectNode *listHead = &gObjectLists[get_object_list_from_behavior(behaviorAddr)];
+    struct ObjectNode *obj = listHead->next;
+
+    while (listHead != obj) {
+        if (((struct Object *) obj)->behavior == behaviorAddr) {
+            return (struct Object *)obj;
+        }
+
+        obj = obj->next;
+    }
+
+    return NULL;
+}
+
 struct Object *cur_obj_find_nearby_held_actor(const BehaviorScript *behavior, f32 maxDist) {
+    behavior = smlua_override_behavior(behavior);
     const BehaviorScript *behaviorAddr = segmented_to_virtual(behavior);
     struct ObjectNode *listHead;
     struct Object *obj;
@@ -944,7 +1125,7 @@ struct Object *cur_obj_find_nearby_held_actor(const BehaviorScript *behavior, f3
     return foundObj;
 }
 
-static void cur_obj_reset_timer_and_subaction(void) {
+void cur_obj_reset_timer_and_subaction(void) {
     o->oTimer = 0;
     o->oSubAction = 0;
 }
@@ -955,8 +1136,8 @@ void cur_obj_change_action(s32 action) {
     cur_obj_reset_timer_and_subaction();
 }
 
-void cur_obj_set_vel_from_mario_vel(f32 f12, f32 f14) {
-    f32 sp4 = gMarioStates[0].forwardVel;
+void cur_obj_set_vel_from_mario_vel(struct MarioState* m, f32 f12, f32 f14) {
+    f32 sp4 = m->forwardVel;
     f32 sp0 = f12 * f14;
 
     if (sp4 < sp0) {
@@ -967,42 +1148,40 @@ void cur_obj_set_vel_from_mario_vel(f32 f12, f32 f14) {
 }
 
 BAD_RETURN(s16) cur_obj_reverse_animation(void) {
-    if (o->header.gfx.unk38.animFrame >= 0) {
-        o->header.gfx.unk38.animFrame--;
+    if (o->header.gfx.animInfo.animFrame >= 0) {
+        o->header.gfx.animInfo.animFrame--;
     }
 }
 
 BAD_RETURN(s32) cur_obj_extend_animation_if_at_end(void) {
-    s32 sp4 = o->header.gfx.unk38.animFrame;
-    s32 sp0 = o->header.gfx.unk38.curAnim->unk08 - 2;
+    s32 sp4 = o->header.gfx.animInfo.animFrame;
+    s32 sp0 = o->header.gfx.animInfo.curAnim->loopEnd - 2;
 
-    if (sp4 == sp0) o->header.gfx.unk38.animFrame--;
+    if (sp4 == sp0) o->header.gfx.animInfo.animFrame--;
 }
 
 s32 cur_obj_check_if_near_animation_end(void) {
-    u32 spC = (s32) o->header.gfx.unk38.curAnim->flags;
-    s32 sp8 = o->header.gfx.unk38.animFrame;
-    s32 sp4 = o->header.gfx.unk38.curAnim->unk08 - 2;
-    s32 sp0 = FALSE;
+    u32 animFlags = (s32) o->header.gfx.animInfo.curAnim->flags;
+    s32 animFrame = o->header.gfx.animInfo.animFrame;
+    s32 nearLoopEnd = o->header.gfx.animInfo.curAnim->loopEnd - 2;
+    s32 isNearEnd = FALSE;
 
-    if (spC & 0x01) {
-        if (sp4 + 1 == sp8) {
-            sp0 = TRUE;
-        }
+    if (animFlags & ANIM_FLAG_NOLOOP && nearLoopEnd + 1 == animFrame) {
+        isNearEnd = TRUE;
     }
 
-    if (sp8 == sp4) {
-        sp0 = TRUE;
+    if (animFrame == nearLoopEnd) {
+        isNearEnd = TRUE;
     }
 
-    return sp0;
+    return isNearEnd;
 }
 
 s32 cur_obj_check_if_at_animation_end(void) {
-    s32 sp4 = o->header.gfx.unk38.animFrame;
-    s32 sp0 = o->header.gfx.unk38.curAnim->unk08 - 1;
+    s32 animFrame = o->header.gfx.animInfo.animFrame;
+    s32 lastFrame = o->header.gfx.animInfo.curAnim->loopEnd - 1;
 
-    if (sp4 == sp0) {
+    if (animFrame == lastFrame) {
         return TRUE;
     } else {
         return FALSE;
@@ -1010,7 +1189,7 @@ s32 cur_obj_check_if_at_animation_end(void) {
 }
 
 s32 cur_obj_check_anim_frame(s32 frame) {
-    s32 animFrame = o->header.gfx.unk38.animFrame;
+    s32 animFrame = o->header.gfx.animInfo.animFrame;
 
     if (animFrame == frame) {
         return TRUE;
@@ -1020,7 +1199,7 @@ s32 cur_obj_check_anim_frame(s32 frame) {
 }
 
 s32 cur_obj_check_anim_frame_in_range(s32 startFrame, s32 rangeLength) {
-    s32 animFrame = o->header.gfx.unk38.animFrame;
+    s32 animFrame = o->header.gfx.animInfo.animFrame;
 
     if (animFrame >= startFrame && animFrame < startFrame + rangeLength) {
         return TRUE;
@@ -1030,7 +1209,7 @@ s32 cur_obj_check_anim_frame_in_range(s32 startFrame, s32 rangeLength) {
 }
 
 s32 cur_obj_check_frame_prior_current_frame(s16 *a0) {
-    s16 sp6 = o->header.gfx.unk38.animFrame;
+    s16 sp6 = o->header.gfx.animInfo.animFrame;
 
     while (*a0 != -1) {
         if (*a0 == sp6) {
@@ -1043,16 +1222,16 @@ s32 cur_obj_check_frame_prior_current_frame(s16 *a0) {
     return FALSE;
 }
 
-s32 mario_is_in_air_action(void) {
-    if (gMarioStates[0].action & ACT_FLAG_AIR) {
+s32 mario_is_in_air_action(struct MarioState* m) {
+    if (m->action & ACT_FLAG_AIR) {
         return TRUE;
     } else {
         return FALSE;
     }
 }
 
-s32 mario_is_dive_sliding(void) {
-    if (gMarioStates[0].action == ACT_DIVE_SLIDE) {
+s32 mario_is_dive_sliding(struct MarioState* m) {
+    if (m->action == ACT_DIVE_SLIDE) {
         return TRUE;
     } else {
         return FALSE;
@@ -1075,13 +1254,13 @@ void cur_obj_unrender_and_reset_state(s32 sp18, s32 sp1C) {
     o->oAction = sp1C;
 }
 
-static void cur_obj_move_after_thrown_or_dropped(f32 forwardVel, f32 velY) {
+void cur_obj_move_after_thrown_or_dropped(f32 forwardVel, f32 velY) {
     o->oMoveFlags = 0;
     o->oFloorHeight = find_floor_height(o->oPosX, o->oPosY + 160.0f, o->oPosZ);
 
     if (o->oFloorHeight > o->oPosY) {
         o->oPosY = o->oFloorHeight;
-    } else if (o->oFloorHeight < -10000.0f) {
+    } else if (o->oFloorHeight < gLevelValues.floorLowerLimitMisc) {
         //! OoB failsafe
         obj_copy_pos(o, gMarioObject);
         o->oFloorHeight = find_floor_height(o->oPosX, o->oPosY, o->oPosZ);
@@ -1096,7 +1275,7 @@ static void cur_obj_move_after_thrown_or_dropped(f32 forwardVel, f32 velY) {
 }
 
 void cur_obj_get_thrown_or_placed(f32 forwardVel, f32 velY, s32 thrownAction) {
-    if (o->behavior == segmented_to_virtual(bhvBowser)) {
+    if (o->behavior == segmented_to_virtual(smlua_override_behavior(bhvBowser))) {
         // Interestingly, when bowser is thrown, he is offset slightly to
         // Mario's right
         cur_obj_set_pos_relative_to_parent(-41.684f, 85.859f, 321.577f);
@@ -1114,6 +1293,11 @@ void cur_obj_get_thrown_or_placed(f32 forwardVel, f32 velY, s32 thrownAction) {
         o->oAction = thrownAction;
         cur_obj_move_after_thrown_or_dropped(forwardVel, velY);
     }
+
+    struct SyncObject* so = sync_object_get(o->oSyncID);
+    if (so && so->owned) {
+        network_send_object(o);
+    }
 }
 
 void cur_obj_get_dropped(void) {
@@ -1122,10 +1306,20 @@ void cur_obj_get_dropped(void) {
 
     o->oHeldState = HELD_FREE;
     cur_obj_move_after_thrown_or_dropped(0.0f, 0.0f);
+
+    struct SyncObject* so = sync_object_get(o->oSyncID);
+    if (so && so->owned) {
+        network_send_object(o);
+    }
 }
 
 void cur_obj_set_model(s32 modelID) {
-    o->header.gfx.sharedChild = gLoadedGraphNodes[modelID];
+    obj_set_model(o, modelID);
+}
+
+void obj_set_model(struct Object* obj, s32 modelID) {
+    obj->header.gfx.sharedChild = gLoadedGraphNodes[modelID];
+    dynos_actor_override((void*)&obj->header.gfx.sharedChild);
 }
 
 void mario_set_flag(s32 flag) {
@@ -1148,7 +1342,9 @@ void obj_mark_for_deletion(struct Object *obj) {
     //  setting it to 0 could potentially enable unexpected behavior. After an
     //  object is marked for deletion, it still updates on that frame (I think),
     //  so this is worth looking into.
-    obj->activeFlags = ACTIVE_FLAG_DEACTIVATED;
+    if (obj != NULL) {
+        obj->activeFlags = ACTIVE_FLAG_DEACTIVATED;
+    }
 }
 
 void cur_obj_disable(void) {
@@ -1182,7 +1378,7 @@ struct Surface *cur_obj_update_floor_height_and_get_floor(void) {
     return floor;
 }
 
-static void apply_drag_to_value(f32 *value, f32 dragStrength) {
+void apply_drag_to_value(f32 *value, f32 dragStrength) {
     f32 decel;
 
     if (*value != 0) {
@@ -1208,8 +1404,8 @@ void cur_obj_apply_drag_xz(f32 dragStrength) {
     apply_drag_to_value(&o->oVelZ, dragStrength);
 }
 
-static s32 cur_obj_move_xz(f32 steepSlopeNormalY, s32 careAboutEdgesAndSteepSlopes) {
-    struct Surface *intendedFloor;
+s32 cur_obj_move_xz(f32 steepSlopeNormalY, s32 careAboutEdgesAndSteepSlopes) {
+    struct Surface *intendedFloor = NULL;
 
     f32 intendedX = o->oPosX + o->oVelX;
     f32 intendedZ = o->oPosZ + o->oVelZ;
@@ -1229,7 +1425,7 @@ static s32 cur_obj_move_xz(f32 steepSlopeNormalY, s32 careAboutEdgesAndSteepSlop
         }
     }
 
-    if (intendedFloorHeight < -10000.0f) {
+    if (intendedFloorHeight < gLevelValues.floorLowerLimitMisc) {
         // Don't move into OoB
         o->oMoveFlags |= OBJ_MOVE_HIT_EDGE;
         return FALSE;
@@ -1243,7 +1439,7 @@ static s32 cur_obj_move_xz(f32 steepSlopeNormalY, s32 careAboutEdgesAndSteepSlop
             // Don't walk off an edge
             o->oMoveFlags |= OBJ_MOVE_HIT_EDGE;
             return FALSE;
-        } else if (intendedFloor->normal.y > steepSlopeNormalY) {
+        } else if (intendedFloor != NULL && intendedFloor->normal.y > steepSlopeNormalY) {
             // Allow movement onto a slope, provided it's not too steep
             o->oPosX = intendedX;
             o->oPosZ = intendedZ;
@@ -1253,7 +1449,7 @@ static s32 cur_obj_move_xz(f32 steepSlopeNormalY, s32 careAboutEdgesAndSteepSlop
             o->oMoveFlags |= OBJ_MOVE_HIT_EDGE;
             return FALSE;
         }
-    } else if ((ny = intendedFloor->normal.y) > steepSlopeNormalY || o->oPosY > intendedFloorHeight) {
+    } else if (intendedFloor != NULL && ((ny = intendedFloor->normal.y) > steepSlopeNormalY || o->oPosY > intendedFloorHeight)) {
         // Allow movement upward, provided either:
         // - The target floor is flat enough (e.g. walking up stairs)
         // - We are above the target floor (most likely in the air)
@@ -1267,7 +1463,7 @@ static s32 cur_obj_move_xz(f32 steepSlopeNormalY, s32 careAboutEdgesAndSteepSlop
     return FALSE;
 }
 
-static void cur_obj_move_update_underwater_flags(void) {
+void cur_obj_move_update_underwater_flags(void) {
     f32 decelY = (f32)(sqrtf(o->oVelY * o->oVelY) * (o->oDragStrength * 7.0f)) / 100.0L;
 
     if (o->oVelY > 0) {
@@ -1284,7 +1480,7 @@ static void cur_obj_move_update_underwater_flags(void) {
     }
 }
 
-static void cur_obj_move_update_ground_air_flags(UNUSED f32 gravity, f32 bounciness) {
+void cur_obj_move_update_ground_air_flags(UNUSED f32 gravity, f32 bounciness) {
     o->oMoveFlags &= ~OBJ_MOVE_BOUNCE;
 
     if (o->oPosY < o->oFloorHeight) {
@@ -1319,7 +1515,7 @@ static void cur_obj_move_update_ground_air_flags(UNUSED f32 gravity, f32 bouncin
     o->oMoveFlags &= ~OBJ_MOVE_MASK_IN_WATER;
 }
 
-static f32 cur_obj_move_y_and_get_water_level(f32 gravity, f32 buoyancy) {
+f32 cur_obj_move_y_and_get_water_level(f32 gravity, f32 buoyancy) {
     f32 waterLevel;
 
     o->oVelY += gravity + buoyancy;
@@ -1329,7 +1525,7 @@ static f32 cur_obj_move_y_and_get_water_level(f32 gravity, f32 buoyancy) {
 
     o->oPosY += o->oVelY;
     if (o->activeFlags & ACTIVE_FLAG_UNK10) {
-        waterLevel = -11000.0f;
+        waterLevel = gLevelValues.floorLowerLimit;
     } else {
         waterLevel = find_water_level(o->oPosX, o->oPosZ);
     }
@@ -1388,15 +1584,6 @@ void cur_obj_move_y(f32 gravity, f32 bounciness, f32 buoyancy) {
 }
 
 static void stub_obj_helpers_1(void) {
-}
-
-static s32 clear_move_flag(u32 *bitSet, s32 flag) {
-    if (*bitSet & flag) {
-        *bitSet &= flag ^ 0xFFFFFFFF;
-        return TRUE;
-    } else {
-        return FALSE;
-    }
 }
 
 void cur_obj_unused_resolve_wall_collisions(f32 offsetY, f32 radius) {
@@ -1458,6 +1645,7 @@ f32 increment_velocity_toward_range(f32 value, f32 center, f32 zeroThreshold, f3
 }
 
 s32 obj_check_if_collided_with_object(struct Object *obj1, struct Object *obj2) {
+    if (obj1 == NULL) { return FALSE; }
     s32 i;
     for (i = 0; i < obj1->numCollidedObjs; i++) {
         if (obj1->collidedObjs[i] == obj2) {
@@ -1477,6 +1665,7 @@ void obj_set_behavior(struct Object *obj, const BehaviorScript *behavior) {
 }
 
 s32 cur_obj_has_behavior(const BehaviorScript *behavior) {
+    behavior = smlua_override_behavior(behavior);
     if (o->behavior == segmented_to_virtual(behavior)) {
         return TRUE;
     } else {
@@ -1485,6 +1674,7 @@ s32 cur_obj_has_behavior(const BehaviorScript *behavior) {
 }
 
 s32 obj_has_behavior(struct Object *obj, const BehaviorScript *behavior) {
+    behavior = smlua_override_behavior(behavior);
     if (obj->behavior == segmented_to_virtual(behavior)) {
         return TRUE;
     } else {
@@ -1492,10 +1682,20 @@ s32 obj_has_behavior(struct Object *obj, const BehaviorScript *behavior) {
     }
 }
 
-f32 cur_obj_lateral_dist_from_mario_to_home(void) {
+f32 cur_obj_lateral_dist_from_obj_to_home(struct Object *obj) {
     f32 dist;
-    f32 dx = o->oHomeX - gMarioObject->oPosX;
-    f32 dz = o->oHomeZ - gMarioObject->oPosZ;
+    f32 dx = o->oHomeX - obj->oPosX;
+    f32 dz = o->oHomeZ - obj->oPosZ;
+
+    dist = sqrtf(dx * dx + dz * dz);
+    return dist;
+}
+
+f32 cur_obj_lateral_dist_from_mario_to_home(void) {
+    struct Object* player = nearest_player_to_object(o);
+    f32 dist;
+    f32 dx = o->oHomeX - player->oPosX;
+    f32 dz = o->oHomeZ - player->oPosZ;
 
     dist = sqrtf(dx * dx + dz * dz);
     return dist;
@@ -1527,7 +1727,7 @@ s32 cur_obj_outside_home_square(f32 halfLength) {
         return TRUE;
     }
 
-    return 0;
+    return FALSE;
 }
 
 s32 cur_obj_outside_home_rectangle(f32 minX, f32 maxX, f32 minZ, f32 maxZ) {
@@ -1554,6 +1754,7 @@ void cur_obj_set_pos_to_home(void) {
     o->oPosX = o->oHomeX;
     o->oPosY = o->oHomeY;
     o->oPosZ = o->oHomeZ;
+    o->header.gfx.skipInterpolationTimestamp = gGlobalTimer;
 }
 
 void cur_obj_set_pos_to_home_and_stop(void) {
@@ -1579,12 +1780,18 @@ void cur_obj_start_cam_event(UNUSED struct Object *obj, s32 cameraEvent) {
 
 void set_mario_interact_hoot_if_in_range(UNUSED s32 sp0, UNUSED s32 sp4, f32 sp8) {
     if (o->oDistanceToMario < sp8) {
-        gMarioObject->oInteractStatus = 1;
+        gMarioObject->oInteractStatus = INT_STATUS_HOOT_GRABBED_BY_MARIO;
     }
 }
 
 void obj_set_billboard(struct Object *obj) {
+    if (obj == NULL) { return; }
     obj->header.gfx.node.flags |= GRAPH_RENDER_BILLBOARD;
+}
+
+void obj_set_cylboard(struct Object *obj) {
+    if (obj == NULL) { return; }
+    obj->header.gfx.node.flags |= GRAPH_RENDER_CYLBOARD;
 }
 
 void cur_obj_set_hitbox_radius_and_height(f32 radius, f32 height) {
@@ -1597,9 +1804,10 @@ void cur_obj_set_hurtbox_radius_and_height(f32 radius, f32 height) {
     o->hurtboxHeight = height;
 }
 
-static void obj_spawn_loot_coins(struct Object *obj, s32 numCoins, f32 sp30,
+void obj_spawn_loot_coins(struct Object *obj, s32 numCoins, f32 sp30,
                                     const BehaviorScript *coinBehavior,
                                     s16 posJitter, s16 model) {
+    if (obj == NULL) { return; }
     s32 i;
     f32 spawnHeight;
     struct Surface *floor;
@@ -1618,6 +1826,7 @@ static void obj_spawn_loot_coins(struct Object *obj, s32 numCoins, f32 sp30,
         obj->oNumLootCoins--;
 
         coin = spawn_object(obj, model, coinBehavior);
+        if (coin == NULL) { return; }
         obj_translate_xz_random(coin, posJitter);
         coin->oPosY = spawnHeight;
         coin->oCoinUnk110 = sp30;
@@ -1632,7 +1841,7 @@ void obj_spawn_loot_yellow_coins(struct Object *obj, s32 numCoins, f32 sp28) {
     obj_spawn_loot_coins(obj, numCoins, sp28, bhvSingleCoinGetsSpawned, 0, MODEL_YELLOW_COIN);
 }
 
-void cur_obj_spawn_loot_coin_at_mario_pos(void) {
+void cur_obj_spawn_loot_coin_at_mario_pos(struct MarioState* m) {
     struct Object *coin;
     if (o->oNumLootCoins <= 0) {
         return;
@@ -1641,9 +1850,10 @@ void cur_obj_spawn_loot_coin_at_mario_pos(void) {
     o->oNumLootCoins--;
 
     coin = spawn_object(o, MODEL_YELLOW_COIN, bhvSingleCoinGetsSpawned);
+    if (coin == NULL) { return; }
     coin->oVelY = 30.0f;
 
-    obj_copy_pos(coin, gMarioObject);
+    obj_copy_pos(coin, m->marioObj);
 }
 
 f32 cur_obj_abs_y_dist_to_home(void) {
@@ -1657,36 +1867,36 @@ f32 cur_obj_abs_y_dist_to_home(void) {
 }
 
 s32 cur_obj_advance_looping_anim(void) {
-    s32 spC = o->header.gfx.unk38.animFrame;
-    s32 sp8 = o->header.gfx.unk38.curAnim->unk08;
-    s32 sp4;
+    s32 animFrame = o->header.gfx.animInfo.animFrame;
+    s32 loopEnd = o->header.gfx.animInfo.curAnim->loopEnd;
+    s32 result;
 
-    if (spC < 0) {
-        spC = 0;
-    } else if (sp8 - 1 == spC) {
-        spC = 0;
+    if (animFrame < 0) {
+        animFrame = 0;
+    } else if (loopEnd - 1 == animFrame) {
+        animFrame = 0;
     } else {
-        spC++;
+        animFrame++;
     }
 
-    sp4 = (spC << 16) / sp8;
+    result = (animFrame << 16) / loopEnd;
 
-    return sp4;
+    return result;
 }
 
-static s32 cur_obj_detect_steep_floor(s16 steepAngleDegrees) {
+s32 cur_obj_detect_steep_floor(s16 steepAngleDegrees) {
     struct Surface *intendedFloor;
     f32 intendedX, intendedFloorHeight, intendedZ;
     f32 deltaFloorHeight;
     f32 steepNormalY = coss((s16)(steepAngleDegrees * (0x10000 / 360)));
 
-    if (o->oForwardVel != 0) {
+    if (o->oForwardVel != 0.0f) {
         intendedX = o->oPosX + o->oVelX;
         intendedZ = o->oPosZ + o->oVelZ;
         intendedFloorHeight = find_floor(intendedX, o->oPosY, intendedZ, &intendedFloor);
         deltaFloorHeight = intendedFloorHeight - o->oFloorHeight;
 
-        if (intendedFloorHeight < -10000.0f) {
+        if (intendedFloorHeight < gLevelValues.floorLowerLimitMisc) {
             o->oWallAngle = o->oMoveAngleYaw + 0x8000;
             return 2;
         } else if (intendedFloor->normal.y < steepNormalY && deltaFloorHeight > 0
@@ -1725,17 +1935,17 @@ s32 cur_obj_resolve_wall_collisions(void) {
 
             o->oWallAngle = atan2s(wall->normal.z, wall->normal.x);
             if (abs_angle_diff(o->oWallAngle, o->oMoveAngleYaw) > 0x4000) {
-                return 1;
+                return TRUE;
             } else {
-                return 0;
+                return FALSE;
             }
         }
     }
 
-    return 0;
+    return FALSE;
 }
 
-static void cur_obj_update_floor(void) {
+void cur_obj_update_floor(void) {
     struct Surface *floor = cur_obj_update_floor_height_and_get_floor();
     o->oFloor = floor;
 
@@ -1758,7 +1968,7 @@ static void cur_obj_update_floor(void) {
     }
 }
 
-static void cur_obj_update_floor_and_resolve_wall_collisions(s16 steepSlopeDegrees) {
+void cur_obj_update_floor_and_resolve_wall_collisions(s16 steepSlopeDegrees) {
 #ifdef VERSION_JP
     o->oMoveFlags &= ~OBJ_MOVE_ABOVE_LAVA;
 #else
@@ -1824,7 +2034,7 @@ void cur_obj_move_standard(s16 steepSlopeAngleDegrees) {
         cur_obj_move_xz(steepSlopeNormalY, careAboutEdgesAndSteepSlopes);
         cur_obj_move_y(gravity, bounciness, buoyancy);
 
-        if (o->oForwardVel < 0) {
+        if (o->oForwardVel < 0.0f) {
             negativeSpeed = TRUE;
         }
         o->oForwardVel = sqrtf(sqr(o->oVelX) + sqr(o->oVelZ));
@@ -1834,7 +2044,7 @@ void cur_obj_move_standard(s16 steepSlopeAngleDegrees) {
     }
 }
 
-static s32 cur_obj_within_12k_bounds(void) {
+s32 cur_obj_within_12k_bounds(void) {
     if (o->oPosX < -12000.0f || 12000.0f < o->oPosX) {
         return FALSE;
     }
@@ -1851,12 +2061,12 @@ static s32 cur_obj_within_12k_bounds(void) {
 }
 
 void cur_obj_move_using_vel_and_gravity(void) {
-    if (cur_obj_within_12k_bounds()) {
+    //if (cur_obj_within_12k_bounds()) {
         o->oPosX += o->oVelX;
         o->oPosZ += o->oVelZ;
         o->oVelY += o->oGravity; //! No terminal velocity
         o->oPosY += o->oVelY;
-    }
+    //}
 }
 
 void cur_obj_move_using_fvel_and_gravity(void) {
@@ -1903,6 +2113,7 @@ void obj_set_gfx_pos_at_obj_pos(struct Object *obj1, struct Object *obj2) {
  * coordinates, and then add it to the vector at posIndex.
  */
 void obj_translate_local(struct Object *obj, s16 posIndex, s16 localTranslateIndex) {
+    if (obj == NULL) { return; }
     f32 dx = obj->rawData.asF32[localTranslateIndex + 0];
     f32 dy = obj->rawData.asF32[localTranslateIndex + 1];
     f32 dz = obj->rawData.asF32[localTranslateIndex + 2];
@@ -1916,6 +2127,7 @@ void obj_translate_local(struct Object *obj, s16 posIndex, s16 localTranslateInd
 }
 
 void obj_build_transform_from_pos_and_angle(struct Object *obj, s16 posIndex, s16 angleIndex) {
+    if (obj == NULL) { return; }
     f32 translate[3];
     s16 rotation[3];
 
@@ -1931,6 +2143,7 @@ void obj_build_transform_from_pos_and_angle(struct Object *obj, s16 posIndex, s1
 }
 
 void obj_set_throw_matrix_from_transform(struct Object *obj) {
+    if (obj == NULL) { return; }
     if (obj->oFlags & OBJ_FLAG_0020) {
         obj_build_transform_from_pos_and_angle(obj, O_POS_INDEX, O_FACE_ANGLE_INDEX);
         obj_apply_scale_to_transform(obj);
@@ -1944,6 +2157,7 @@ void obj_set_throw_matrix_from_transform(struct Object *obj) {
 }
 
 void obj_build_transform_relative_to_parent(struct Object *obj) {
+    if (obj == NULL) { return; }
     struct Object *parent = obj->parentObj;
 
     obj_build_transform_from_pos_and_angle(obj, O_PARENT_RELATIVE_POS_INDEX, O_FACE_ANGLE_INDEX);
@@ -1962,6 +2176,7 @@ void obj_build_transform_relative_to_parent(struct Object *obj) {
 }
 
 void obj_create_transform_from_self(struct Object *obj) {
+    if (obj == NULL) { return; }
     obj->oFlags &= ~OBJ_FLAG_TRANSFORM_RELATIVE_TO_PARENT;
     obj->oFlags |= OBJ_FLAG_SET_THROW_MATRIX_FROM_TRANSFORM;
 
@@ -2005,8 +2220,13 @@ s32 cur_obj_follow_path(UNUSED s32 unusedArg) {
     startWaypoint = o->oPathedStartWaypoint;
     lastWaypoint = o->oPathedPrevWaypoint;
 
-    if ((lastWaypoint + 1)->flags != WAYPOINT_FLAGS_END) {
-        targetWaypoint = lastWaypoint + 1;
+    // sanity check waypoints
+    if (lastWaypoint == NULL) { lastWaypoint = startWaypoint; }
+    struct Waypoint* tmpWaypoint = (lastWaypoint + 1);
+    if (tmpWaypoint == NULL) { tmpWaypoint = lastWaypoint; }
+
+    if (tmpWaypoint->flags != WAYPOINT_FLAGS_END) {
+        targetWaypoint = tmpWaypoint;
     } else {
         targetWaypoint = startWaypoint;
     }
@@ -2028,7 +2248,9 @@ s32 cur_obj_follow_path(UNUSED s32 unusedArg) {
     // If dot(prevToNext, objToNext) <= 0 (i.e. reached other side of target waypoint)
     if (prevToNextX * objToNextX + prevToNextY * objToNextY + prevToNextZ * objToNextZ <= 0.0f) {
         o->oPathedPrevWaypoint = targetWaypoint;
-        if ((targetWaypoint + 1)->flags == WAYPOINT_FLAGS_END) {
+        struct Waypoint* tmpWaypoint2 = (targetWaypoint + 1);
+        if (tmpWaypoint2 == NULL) { tmpWaypoint2 = targetWaypoint; }
+        if (tmpWaypoint2->flags == WAYPOINT_FLAGS_END) {
             return PATH_REACHED_END;
         } else {
             return PATH_REACHED_WAYPOINT;
@@ -2039,6 +2261,7 @@ s32 cur_obj_follow_path(UNUSED s32 unusedArg) {
 }
 
 void chain_segment_init(struct ChainSegment *segment) {
+    if (segment == NULL) { return; }
     segment->posX = 0.0f;
     segment->posY = 0.0f;
     segment->posZ = 0.0f;
@@ -2058,17 +2281,20 @@ void obj_scale_random(struct Object *obj, f32 rangeLength, f32 minScale) {
 }
 
 void obj_translate_xyz_random(struct Object *obj, f32 rangeLength) {
+    if (obj == NULL) { return; }
     obj->oPosX += random_float() * rangeLength - rangeLength * 0.5f;
     obj->oPosY += random_float() * rangeLength - rangeLength * 0.5f;
     obj->oPosZ += random_float() * rangeLength - rangeLength * 0.5f;
 }
 
 void obj_translate_xz_random(struct Object *obj, f32 rangeLength) {
+    if (obj == NULL) { return; }
     obj->oPosX += random_float() * rangeLength - rangeLength * 0.5f;
     obj->oPosZ += random_float() * rangeLength - rangeLength * 0.5f;
 }
 
-static void obj_build_vel_from_transform(struct Object *a0) {
+void obj_build_vel_from_transform(struct Object *a0) {
+    if (a0 == NULL) { return; }
     f32 spC = a0->oUnkC0;
     f32 sp8 = a0->oUnkBC;
     f32 sp4 = a0->oForwardVel;
@@ -2092,19 +2318,21 @@ s16 cur_obj_reflect_move_angle_off_wall(void) {
 }
 
 void cur_obj_spawn_particles(struct SpawnParticlesInfo *info) {
+    if (info == NULL) { return; }
     struct Object *particle;
     s32 i;
     f32 scale;
     s32 numParticles = info->count;
 
     // If there are a lot of objects already, limit the number of particles
-    if (gPrevFrameObjectCount > 150 && numParticles > 10) {
+    if (gPrevFrameObjectCount > (OBJECT_POOL_CAPACITY * 150 / 240) && numParticles > 10) {
         numParticles = 10;
     }
+    
 
     // We're close to running out of object slots, so don't spawn particles at
     // all
-    if (gPrevFrameObjectCount > 210) {
+    if (gPrevFrameObjectCount > (OBJECT_POOL_CAPACITY * 210 / 240)) {
         numParticles = 0;
     }
 
@@ -2112,6 +2340,7 @@ void cur_obj_spawn_particles(struct SpawnParticlesInfo *info) {
         scale = random_float() * (info->sizeRange * 0.1f) + info->sizeBase * 0.1f;
 
         particle = spawn_object(o, info->model, bhvWhitePuffExplosion);
+        if (particle == NULL) { return; }
 
         particle->oBehParams2ndByte = info->behParam;
         particle->oMoveAngleYaw = random_u16();
@@ -2127,6 +2356,7 @@ void cur_obj_spawn_particles(struct SpawnParticlesInfo *info) {
 }
 
 void obj_set_hitbox(struct Object *obj, struct ObjectHitbox *hitbox) {
+    if (obj == NULL || hitbox == NULL) { return; }
     if (!(obj->oFlags & OBJ_FLAG_30)) {
         obj->oFlags |= OBJ_FLAG_30;
 
@@ -2161,11 +2391,11 @@ f32 absf(f32 x) {
     }
 }
 
-s32 absi(s32 a0) {
-    if (a0 >= 0) {
-        return a0;
+s32 absi(s32 x) {
+    if (x >= 0) {
+        return x;
     } else {
-        return -a0;
+        return -x;
     }
 }
 
@@ -2188,9 +2418,12 @@ s32 cur_obj_wait_then_blink(s32 timeUntilBlinking, s32 numBlinks) {
 }
 
 s32 cur_obj_is_mario_ground_pounding_platform(void) {
-    if (gMarioObject->platform == o) {
-        if (gMarioStates[0].action == ACT_GROUND_POUND_LAND) {
-            return TRUE;
+    for (s32 i = 0; i < MAX_PLAYERS; i++) {
+        if (!is_player_active(&gMarioStates[i])) { continue; }
+        if (gMarioStates[i].marioObj->platform == o) {
+            if (gMarioStates[i].action == ACT_GROUND_POUND_LAND) {
+                return TRUE;
+            }
         }
     }
 
@@ -2207,27 +2440,42 @@ void spawn_mist_particles_with_sound(u32 sp18) {
 }
 
 void cur_obj_push_mario_away(f32 radius) {
-    f32 marioRelX = gMarioObject->oPosX - o->oPosX;
-    f32 marioRelZ = gMarioObject->oPosZ - o->oPosZ;
-    f32 marioDist = sqrtf(sqr(marioRelX) + sqr(marioRelZ));
+    for (s32 i = 0; i < MAX_PLAYERS; i++) {
+        struct Object* player = gMarioStates[i].marioObj;
+        f32 marioRelX = player->oPosX - o->oPosX;
+        f32 marioRelZ = player->oPosZ - o->oPosZ;
+        f32 marioDist = sqrtf(sqr(marioRelX) + sqr(marioRelZ));
 
-    if (marioDist < radius) {
-        //! If this function pushes Mario out of bounds, it will trigger Mario's
-        //  oob failsafe
-        gMarioStates[0].pos[0] += (radius - marioDist) / radius * marioRelX;
-        gMarioStates[0].pos[2] += (radius - marioDist) / radius * marioRelZ;
+        if (marioDist < radius) {
+            //! If this function pushes Mario out of bounds, it will trigger Mario's
+            //  oob failsafe
+            gMarioStates[i].pos[0] += (radius - marioDist) / radius * marioRelX;
+            gMarioStates[i].pos[2] += (radius - marioDist) / radius * marioRelZ;
+        }
     }
 }
 
 void cur_obj_push_mario_away_from_cylinder(f32 radius, f32 extentY) {
-    f32 marioRelY = gMarioObject->oPosY - o->oPosY;
+    for (s32 i = 0; i < MAX_PLAYERS; i++) {
+        struct Object* player = gMarioStates[i].marioObj;
+        f32 marioRelY = player->oPosY - o->oPosY;
 
-    if (marioRelY < 0) {
-        marioRelY = -marioRelY;
-    }
+        if (marioRelY < 0.0f) {
+            marioRelY = -marioRelY;
+        }
 
-    if (marioRelY < extentY) {
-        cur_obj_push_mario_away(radius);
+        if (marioRelY >= extentY) { continue; }
+
+        f32 marioRelX = player->oPosX - o->oPosX;
+        f32 marioRelZ = player->oPosZ - o->oPosZ;
+        f32 marioDist = sqrtf(sqr(marioRelX) + sqr(marioRelZ));
+
+        if (marioDist < radius) {
+            //! If this function pushes Mario out of bounds, it will trigger Mario's
+            //  oob failsafe
+            gMarioStates[i].pos[0] += (radius - marioDist) / radius * marioRelX;
+            gMarioStates[i].pos[2] += (radius - marioDist) / radius * marioRelZ;
+        }
     }
 }
 
@@ -2302,9 +2550,19 @@ void stub_obj_helpers_4(void) {
 s32 cur_obj_is_mario_on_platform(void) {
     if (gMarioObject->platform == o) {
         return TRUE;
-    } else {
-        return FALSE;
     }
+    return FALSE;
+}
+
+s32 cur_obj_is_any_player_on_platform(void) {
+    for (s32 i = 0; i < MAX_PLAYERS; i++) {
+        if (!is_player_active(&gMarioStates[i])) { continue; }
+        if (gMarioStates[i].marioObj == NULL) { continue; }
+        if (gMarioStates[i].marioObj->platform == o) {
+            return TRUE;
+        }
+    }
+    return FALSE;
 }
 
 s32 cur_obj_shake_y_until(s32 cycles, s32 amount) {
@@ -2323,11 +2581,11 @@ s32 cur_obj_shake_y_until(s32 cycles, s32 amount) {
 
 s32 cur_obj_move_up_and_down(s32 a0) {
     if (a0 >= 4 || a0 < 0) {
-        return 1;
+        return TRUE;
     }
 
     o->oPosY += D_8032F0A0[a0];
-    return 0;
+    return FALSE;
 }
 
 void cur_obj_call_action_function(void (*actionFunctions[])(void)) {
@@ -2335,8 +2593,9 @@ void cur_obj_call_action_function(void (*actionFunctions[])(void)) {
     actionFunction();
 }
 
-static struct Object *spawn_star_with_no_lvl_exit(s32 sp20, s32 sp24) {
+struct Object *spawn_star_with_no_lvl_exit(s32 sp20, s32 sp24) {
     struct Object *sp1C = spawn_object(o, MODEL_STAR, bhvSpawnedStarNoLevelExit);
+    if (sp1C == NULL) { return NULL; }
     sp1C->oSparkleSpawnUnk1B0 = sp24;
     sp1C->oBehParams = o->oBehParams;
     sp1C->oBehParams2ndByte = sp20;
@@ -2355,24 +2614,25 @@ s32 bit_shift_left(s32 a0) {
 }
 
 s32 cur_obj_mario_far_away(void) {
-    f32 dx = o->oHomeX - gMarioObject->oPosX;
-    f32 dy = o->oHomeY - gMarioObject->oPosY;
-    f32 dz = o->oHomeZ - gMarioObject->oPosZ;
-    f32 marioDistToHome = sqrtf(dx * dx + dy * dy + dz * dz);
-
-    if (o->oDistanceToMario > 2000.0f && marioDistToHome > 2000.0f) {
-        return TRUE;
-    } else {
-        return FALSE;
+    for (s32 i = 0; i < MAX_PLAYERS; i++) {
+        if (!is_player_active(&gMarioStates[i])) { continue; }
+        struct Object* player = gMarioStates[i].marioObj;
+        f32 dx = o->oHomeX - player->oPosX;
+        f32 dy = o->oHomeY - player->oPosY;
+        f32 dz = o->oHomeZ - player->oPosZ;
+        f32 marioDistToHome = sqrtf(dx * dx + dy * dy + dz * dz);
+        if (marioDistToHome <= 2000.0f) { return FALSE; }
     }
+    return (o->oDistanceToMario > 2000.0f);
 }
 
 s32 is_mario_moving_fast_or_in_air(s32 speedThreshold) {
-    if (gMarioStates[0].forwardVel > speedThreshold) {
+    struct MarioState* marioState = nearest_mario_state_to_object(o);
+    if (marioState->forwardVel > speedThreshold) {
         return TRUE;
     }
 
-    if (gMarioStates[0].action & ACT_FLAG_AIR) {
+    if (marioState->action & ACT_FLAG_AIR) {
         return TRUE;
     } else {
         return FALSE;
@@ -2420,28 +2680,35 @@ void bhv_init_room(void) {
 }
 
 void cur_obj_enable_rendering_if_mario_in_room(void) {
-    register s32 marioInRoom;
+    if (o->oRoom == -1) { return; }
+    if (gMarioCurrentRoom == 0) { return; }
 
-    if (o->oRoom != -1 && gMarioCurrentRoom != 0) {
-        if (gMarioCurrentRoom == o->oRoom) {
-            marioInRoom = TRUE;
-        } else if (gDoorAdjacentRooms[gMarioCurrentRoom][0] == o->oRoom) {
-            marioInRoom = TRUE;
-        } else if (gDoorAdjacentRooms[gMarioCurrentRoom][1] == o->oRoom) {
-            marioInRoom = TRUE;
-        } else {
-            marioInRoom = FALSE;
-        }
+    u8 marioInRoom = FALSE;
 
-        if (marioInRoom) {
-            cur_obj_enable_rendering();
-            o->activeFlags &= ~ACTIVE_FLAG_IN_DIFFERENT_ROOM;
-            gNumRoomedObjectsInMarioRoom++;
-        } else {
-            cur_obj_disable_rendering();
-            o->activeFlags |= ACTIVE_FLAG_IN_DIFFERENT_ROOM;
-            gNumRoomedObjectsNotInMarioRoom++;
+    for (s32 i = 0; i < MAX_PLAYERS; i++) {
+        if (gMarioStates[i].currentRoom != 0) {
+            s16 currentRoom = gMarioStates[i].currentRoom;
+            if (currentRoom == o->oRoom) {
+                marioInRoom = TRUE;
+            } else if (gDoorAdjacentRooms[currentRoom][0] == o->oRoom) {
+                marioInRoom = TRUE;
+            } else if (gDoorAdjacentRooms[currentRoom][1] == o->oRoom) {
+                marioInRoom = TRUE;
+            }
         }
+    }
+
+    u8 inViewOfOpenDoor = (gDoorCurrentRoom != 0)
+                       && (gDoorAdjacentRooms[gDoorCurrentRoom][0] == o->oRoom || gDoorAdjacentRooms[gDoorCurrentRoom][1] == o->oRoom);
+
+    if (marioInRoom || inViewOfOpenDoor) {
+        cur_obj_enable_rendering();
+        o->activeFlags &= ~ACTIVE_FLAG_IN_DIFFERENT_ROOM;
+        gNumRoomedObjectsInMarioRoom++;
+    } else {
+        cur_obj_disable_rendering();
+        o->activeFlags |= ACTIVE_FLAG_IN_DIFFERENT_ROOM;
+        gNumRoomedObjectsNotInMarioRoom++;
     }
 }
 
@@ -2493,13 +2760,12 @@ void cur_obj_if_hit_wall_bounce_away(void) {
 }
 
 s32 cur_obj_hide_if_mario_far_away_y(f32 distY) {
-    if (absf(o->oPosY - gMarioObject->oPosY) < distY) {
+    if (absf(o->oPosY - gMarioStates[0].marioObj->oPosY) < distY * draw_distance_scalar()) {
         cur_obj_unhide();
         return FALSE;
-    } else {
-        cur_obj_hide();
-        return TRUE;
     }
+    cur_obj_hide();
+    return TRUE;
 }
 
 Gfx *geo_offset_klepto_held_object(s32 callContext, struct GraphNode *node, UNUSED Mat4 mtx) {
@@ -2537,6 +2803,13 @@ void enable_time_stop(void) {
     gTimeStopState |= TIME_STOP_ENABLED;
 }
 
+void enable_time_stop_if_alone(void) {
+    if (network_player_connected_count() > 1) {
+        return;
+    }
+    gTimeStopState |= TIME_STOP_ENABLED;
+}
+
 void disable_time_stop(void) {
     gTimeStopState &= ~TIME_STOP_ENABLED;
 }
@@ -2545,21 +2818,25 @@ void set_time_stop_flags(s32 flags) {
     gTimeStopState |= flags;
 }
 
+void set_time_stop_flags_if_alone(s32 flags) {
+    if (network_player_connected_count() > 1) {
+        return;
+    }
+    gTimeStopState |= flags;
+}
+
 void clear_time_stop_flags(s32 flags) {
     gTimeStopState = gTimeStopState & (flags ^ 0xFFFFFFFF);
 }
 
-s32 cur_obj_can_mario_activate_textbox(f32 radius, f32 height, UNUSED s32 unused) {
-    f32 latDistToMario;
-    UNUSED s16 angleFromMario;
-
+s32 cur_obj_can_mario_activate_textbox(struct MarioState* m, f32 radius, f32 height, UNUSED s32 unused) {
     if (o->oDistanceToMario < 1500.0f) {
-        latDistToMario = lateral_dist_between_objects(o, gMarioObject);
-        angleFromMario = obj_angle_to_object(gMarioObject, o);
+        f32 latDistToMario = lateral_dist_between_objects(o, m->marioObj);
+        UNUSED s16 angleFromMario = obj_angle_to_object(m->marioObj, o);
 
-        if (latDistToMario < radius && o->oPosY < gMarioObject->oPosY + 160.0f
-            && gMarioObject->oPosY < o->oPosY + height && !(gMarioStates[0].action & ACT_FLAG_AIR)
-            && mario_ready_to_speak()) {
+        if (latDistToMario < radius && o->oPosY < m->marioObj->oPosY + 160.0f
+            && m->marioObj->oPosY < o->oPosY + height && !(m->action & ACT_FLAG_AIR)
+            && mario_ready_to_speak(m)) {
             return TRUE;
         }
     }
@@ -2567,23 +2844,27 @@ s32 cur_obj_can_mario_activate_textbox(f32 radius, f32 height, UNUSED s32 unused
     return FALSE;
 }
 
-s32 cur_obj_can_mario_activate_textbox_2(f32 radius, f32 height) {
+s32 cur_obj_can_mario_activate_textbox_2(struct MarioState* m, f32 radius, f32 height) {
     // The last argument here is unused. When this function is called directly the argument is always set to 0x7FFF.
-    return cur_obj_can_mario_activate_textbox(radius, height, 0x1000);
+    return cur_obj_can_mario_activate_textbox(m, radius, height, 0x1000);
 }
 
-static void cur_obj_end_dialog(s32 dialogFlags, s32 dialogResult) {
+void cur_obj_end_dialog(struct MarioState* m, s32 dialogFlags, s32 dialogResult) {
+    if (m->playerIndex != 0) { return; }
+
     o->oDialogResponse = dialogResult;
     o->oDialogState++;
 
     if (!(dialogFlags & DIALOG_UNK1_FLAG_4)) {
-        set_mario_npc_dialog(0);
+        set_mario_npc_dialog(m, 0, NULL);
     }
 }
 
-s32 cur_obj_update_dialog(s32 actionArg, s32 dialogFlags, s32 dialogID, UNUSED s32 unused) {
+s32 cur_obj_update_dialog(struct MarioState* m, s32 actionArg, s32 dialogFlags, s32 dialogID, UNUSED s32 unused, u8 (*inContinueDialogFunction)(void)) {
     s32 dialogResponse = 0;
     UNUSED s32 doneTurning = TRUE;
+
+    if (m->playerIndex != 0) { return 0; }
 
     switch (o->oDialogState) {
 #ifdef VERSION_JP
@@ -2591,7 +2872,7 @@ s32 cur_obj_update_dialog(s32 actionArg, s32 dialogFlags, s32 dialogID, UNUSED s
             //! We enable time stop even if Mario is not ready to speak. This
             //  allows us to move during time stop as long as Mario never enters
             //  an action that can be interrupted with text.
-            if (gMarioState->health >= 0x100) {
+            if (m->health >= 0x100) {
                 gTimeStopState |= TIME_STOP_ENABLED;
                 o->activeFlags |= ACTIVE_FLAG_INITIATED_TIME_STOP;
                 o->oDialogState++;
@@ -2601,9 +2882,9 @@ s32 cur_obj_update_dialog(s32 actionArg, s32 dialogFlags, s32 dialogID, UNUSED s
         case DIALOG_UNK1_ENABLE_TIME_STOP:
             // Patched :(
             // Wait for Mario to be ready to speak, and then enable time stop
-            if (mario_ready_to_speak() || gMarioState->action == ACT_READING_NPC_DIALOG) {
-                gTimeStopState |= TIME_STOP_ENABLED;
-                o->activeFlags |= ACTIVE_FLAG_INITIATED_TIME_STOP;
+            if (mario_ready_to_speak(m) || m->action == ACT_READING_NPC_DIALOG) {
+                //gTimeStopState |= TIME_STOP_ENABLED;
+                //o->activeFlags |= ACTIVE_FLAG_INITIATED_TIME_STOP;
                 o->oDialogState++;
             } else {
                 break;
@@ -2613,7 +2894,7 @@ s32 cur_obj_update_dialog(s32 actionArg, s32 dialogFlags, s32 dialogID, UNUSED s
 #endif
 
         case DIALOG_UNK1_INTERRUPT_MARIO_ACTION:
-            if (set_mario_npc_dialog(actionArg) == 2) {
+            if (set_mario_npc_dialog(m, actionArg, inContinueDialogFunction) == 2) {
                 o->oDialogState++;
             }
             break;
@@ -2630,19 +2911,19 @@ s32 cur_obj_update_dialog(s32 actionArg, s32 dialogFlags, s32 dialogID, UNUSED s
         case DIALOG_UNK1_AWAIT_DIALOG:
             if (dialogFlags & DIALOG_UNK1_FLAG_RESPONSE) {
                 if (gDialogResponse != 0) {
-                    cur_obj_end_dialog(dialogFlags, gDialogResponse);
+                    cur_obj_end_dialog(m, dialogFlags, gDialogResponse);
                 }
             } else if (dialogFlags & DIALOG_UNK1_FLAG_DEFAULT) {
                 if (get_dialog_id() == -1) {
-                    cur_obj_end_dialog(dialogFlags, 3);
+                    cur_obj_end_dialog(m, dialogFlags, 3);
                 }
             } else {
-                cur_obj_end_dialog(dialogFlags, 3);
+                cur_obj_end_dialog(m, dialogFlags, 3);
             }
             break;
 
         case DIALOG_UNK1_DISABLE_TIME_STOP:
-            if (gMarioState->action != ACT_READING_NPC_DIALOG || (dialogFlags & DIALOG_UNK1_FLAG_4)) {
+            if (m->action != ACT_READING_NPC_DIALOG || (dialogFlags & DIALOG_UNK1_FLAG_4)) {
                 gTimeStopState &= ~TIME_STOP_ENABLED;
                 o->activeFlags &= ~ACTIVE_FLAG_INITIATED_TIME_STOP;
                 dialogResponse = o->oDialogResponse;
@@ -2658,9 +2939,11 @@ s32 cur_obj_update_dialog(s32 actionArg, s32 dialogFlags, s32 dialogID, UNUSED s
     return dialogResponse;
 }
 
-s32 cur_obj_update_dialog_with_cutscene(s32 actionArg, s32 dialogFlags, s32 cutsceneTable, s32 dialogID) {
+s32 cur_obj_update_dialog_with_cutscene(struct MarioState* m, s32 actionArg, s32 dialogFlags, s32 cutsceneTable, s32 dialogID, u8 (*inContinueDialogFunction)(void)) {
     s32 dialogResponse = 0;
     s32 doneTurning = TRUE;
+
+    if (m->playerIndex != 0) { return 0; }
 
     switch (o->oDialogState) {
 #ifdef VERSION_JP
@@ -2668,9 +2951,9 @@ s32 cur_obj_update_dialog_with_cutscene(s32 actionArg, s32 dialogFlags, s32 cuts
             //! We enable time stop even if Mario is not ready to speak. This
             //  allows us to move during time stop as long as Mario never enters
             //  an action that can be interrupted with text.
-            if (gMarioState->health >= 0x0100) {
-                gTimeStopState |= TIME_STOP_ENABLED;
-                o->activeFlags |= ACTIVE_FLAG_INITIATED_TIME_STOP;
+            if (m->health >= 0x0100) {
+                //gTimeStopState |= TIME_STOP_ENABLED;
+                //o->activeFlags |= ACTIVE_FLAG_INITIATED_TIME_STOP;
                 o->oDialogState++;
                 o->oDialogResponse = 0;
             }
@@ -2678,9 +2961,9 @@ s32 cur_obj_update_dialog_with_cutscene(s32 actionArg, s32 dialogFlags, s32 cuts
 #else
         case DIALOG_UNK2_ENABLE_TIME_STOP:
             // Wait for Mario to be ready to speak, and then enable time stop
-            if (mario_ready_to_speak() || gMarioState->action == ACT_READING_NPC_DIALOG) {
-                gTimeStopState |= TIME_STOP_ENABLED;
-                o->activeFlags |= ACTIVE_FLAG_INITIATED_TIME_STOP;
+            if (mario_ready_to_speak(m) || m->action == ACT_READING_NPC_DIALOG) {
+                //gTimeStopState |= TIME_STOP_ENABLED;
+                //o->activeFlags |= ACTIVE_FLAG_INITIATED_TIME_STOP;
                 o->oDialogState++;
                 o->oDialogResponse = 0;
             } else {
@@ -2692,13 +2975,13 @@ s32 cur_obj_update_dialog_with_cutscene(s32 actionArg, s32 dialogFlags, s32 cuts
 
         case DIALOG_UNK2_TURN_AND_INTERRUPT_MARIO_ACTION:
             if (dialogFlags & DIALOG_UNK2_FLAG_0) {
-                doneTurning = cur_obj_rotate_yaw_toward(obj_angle_to_object(o, gMarioObject), 0x800);
-                if (o->oDialogResponse >= 0x21) {
+                doneTurning = cur_obj_rotate_yaw_toward(obj_angle_to_object(o, m->marioObj), 0x800);
+                if (o->oDialogResponse >= 33) {
                     doneTurning = TRUE;
                 }
             }
 
-            if (set_mario_npc_dialog(actionArg) == 2 && doneTurning) {
+            if (set_mario_npc_dialog(m, actionArg, inContinueDialogFunction) == 2 && doneTurning) {
                 o->oDialogResponse = 0;
                 o->oDialogState++;
             } else {
@@ -2722,13 +3005,13 @@ s32 cur_obj_update_dialog_with_cutscene(s32 actionArg, s32 dialogFlags, s32 cuts
             if (dialogFlags & DIALOG_UNK2_LEAVE_TIME_STOP_ENABLED) {
                 dialogResponse = o->oDialogResponse;
                 o->oDialogState = DIALOG_UNK2_ENABLE_TIME_STOP;
-            } else if (gMarioState->action != ACT_READING_NPC_DIALOG) {
+            } else if (m->action != ACT_READING_NPC_DIALOG) {
                 gTimeStopState &= ~TIME_STOP_ENABLED;
                 o->activeFlags &= ~ACTIVE_FLAG_INITIATED_TIME_STOP;
                 dialogResponse = o->oDialogResponse;
                 o->oDialogState = DIALOG_UNK2_ENABLE_TIME_STOP;
             } else {
-                set_mario_npc_dialog(0);
+                set_mario_npc_dialog(m, 0, NULL);
             }
             break;
     }
@@ -2738,6 +3021,8 @@ s32 cur_obj_update_dialog_with_cutscene(s32 actionArg, s32 dialogFlags, s32 cuts
 
 s32 cur_obj_has_model(u16 modelID) {
     if (o->header.gfx.sharedChild == gLoadedGraphNodes[modelID]) {
+        return TRUE;
+    } else if (o->header.gfx.sharedChild && gLoadedGraphNodes[modelID] && o->header.gfx.sharedChild->georef == gLoadedGraphNodes[modelID]->georef) {
         return TRUE;
     } else {
         return FALSE;
@@ -2781,6 +3066,7 @@ void cur_obj_shake_screen(s32 shake) {
 }
 
 s32 obj_attack_collided_from_other_object(struct Object *obj) {
+    if (obj == NULL) { return FALSE; }
     s32 numCollidedObjs;
     struct Object *other;
     s32 touchedOtherObject = FALSE;
@@ -2789,7 +3075,7 @@ s32 obj_attack_collided_from_other_object(struct Object *obj) {
     if (numCollidedObjs != 0) {
         other = obj->collidedObjs[0];
 
-        if (other != gMarioObject) {
+        if (!(other->oInteractType & INTERACT_PLAYER)) {
             other->oInteractStatus |= ATTACK_PUNCH | INT_STATUS_WAS_ATTACKED | INT_STATUS_INTERACTED
                                       | INT_STATUS_TOUCHED_BOB_OMB;
             touchedOtherObject = TRUE;
@@ -2816,13 +3102,14 @@ s32 cur_obj_was_attacked_or_ground_pounded(void) {
 }
 
 void obj_copy_behavior_params(struct Object *dst, struct Object *src) {
+    if (dst == NULL || src == NULL) { return; }
     dst->oBehParams = src->oBehParams;
     dst->oBehParams2ndByte = src->oBehParams2ndByte;
 }
 
 void cur_obj_init_animation_and_anim_frame(s32 animIndex, s32 animFrame) {
     cur_obj_init_animation_with_sound(animIndex);
-    o->header.gfx.unk38.animFrame = animFrame;
+    o->header.gfx.animInfo.animFrame = animFrame;
 }
 
 s32 cur_obj_init_animation_and_check_if_near_end(s32 animIndex) {
@@ -2905,3 +3192,11 @@ void cur_obj_spawn_star_at_y_offset(f32 targetX, f32 targetY, f32 targetZ, f32 o
     o->oPosY = objectPosY;
 }
 #endif
+
+void cur_obj_set_home_once(void) {
+    if (o->setHome) { return; }
+    o->setHome = TRUE;
+    o->oHomeX = o->oPosX;
+    o->oHomeY = o->oPosY;
+    o->oHomeZ = o->oPosZ;
+}

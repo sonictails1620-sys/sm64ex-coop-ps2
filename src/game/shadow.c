@@ -12,11 +12,13 @@
 #include "segment2.h"
 #include "shadow.h"
 #include "sm64.h"
+#include "game/hardcoded.h"
 
-#ifndef TARGET_N64
 // Avoid Z-fighting
 #define find_floor_height_and_data 0.4 + find_floor_height_and_data
-#endif
+
+extern u8 gRenderingInterpolated;
+extern struct ShadowInterp* gShadowInterpCurrent;
 
 /**
  * @file shadow.c
@@ -75,6 +77,11 @@ struct Shadow {
 #define SHADOW_SHAPE_SQUARE 20
 
 /**
+ * Constant to indicate spike
+ */
+#define SHADOW_SHAPE_SPIKE_EXT 30
+
+/**
  * Constant to indicate a shadow consists of 9 vertices.
  */
 #define SHADOW_WITH_9_VERTS 0
@@ -110,6 +117,39 @@ s8 gShadowAboveWaterOrLava;
 s8 gMarioOnIceOrCarpet;
 s8 sMarioOnFlyingCarpet;
 s16 sSurfaceTypeBelowShadow;
+
+static Vtx* shadow_get_or_alloc_verts(u8 vertCount) {
+    if (gRenderingInterpolated) {
+        if (gShadowInterpCurrent == NULL) {
+            return NULL;
+        }
+        return gShadowInterpCurrent->verts;
+    } else {
+        Vtx* verts = alloc_display_list(vertCount * sizeof(Vtx));
+        if (gShadowInterpCurrent) {
+            gShadowInterpCurrent->verts = verts;
+        }
+        return verts;
+    }
+    return NULL;
+}
+
+static Gfx* shadow_get_or_alloc_display_list(u8 dlCount) {
+    if (gRenderingInterpolated) {
+        if (gShadowInterpCurrent == NULL) {
+            return NULL;
+        }
+        return gShadowInterpCurrent->displayList;
+    } else {
+        Gfx *displayList = alloc_display_list(dlCount * sizeof(Gfx));
+        if (gShadowInterpCurrent) {
+            gShadowInterpCurrent->displayList = displayList;
+        }
+        return displayList;
+    }
+    return NULL;
+
+}
 
 /**
  * Let (oldZ, oldX) be the relative coordinates of a point on a rectangle,
@@ -184,14 +224,13 @@ u8 dim_shadow_with_distance(u8 solidity, f32 distFromFloor) {
  */
 f32 get_water_level_below_shadow(struct Shadow *s) {
     f32 waterLevel = find_water_level(s->parentX, s->parentZ);
-    if (waterLevel < -10000.0) {
+    if (waterLevel < gLevelValues.floorLowerLimitShadow) {
         return 0;
     } else if (s->parentY >= waterLevel && s->floorHeight <= waterLevel) {
         gShadowAboveWaterOrLava = TRUE;
         return waterLevel;
     }
-    //! @bug Missing return statement. This compiles to return `waterLevel`
-    //! incidentally.
+    return waterLevel;
 }
 
 /**
@@ -203,7 +242,7 @@ f32 get_water_level_below_shadow(struct Shadow *s) {
  *                          be dimmed based on its distance to the floor
  */
 s8 init_shadow(struct Shadow *s, f32 xPos, f32 yPos, f32 zPos, s16 shadowScale, u8 overwriteSolidity) {
-    f32 waterLevel;
+    f32 waterLevel = 0;
     f32 floorSteepness;
     struct FloorGeometry *floorGeometry;
 
@@ -225,10 +264,10 @@ s8 init_shadow(struct Shadow *s, f32 xPos, f32 yPos, f32 zPos, s16 shadowScale, 
         s->floorNormalY = 1.0;
         s->floorNormalZ = 0;
         s->floorOriginOffset = -waterLevel;
-    } else {
+    } else if (floorGeometry != NULL) {
         // Don't draw a shadow if the floor is lower than expected possible,
         // or if the y-normal is negative (an unexpected result).
-        if (s->floorHeight < -10000.0 || floorGeometry->normalY <= 0.0) {
+        if (s->floorHeight < gLevelValues.floorLowerLimitShadow || floorGeometry->normalY <= 0.0) {
             return 1;
         }
 
@@ -236,6 +275,9 @@ s8 init_shadow(struct Shadow *s, f32 xPos, f32 yPos, f32 zPos, s16 shadowScale, 
         s->floorNormalY = floorGeometry->normalY;
         s->floorNormalZ = floorGeometry->normalZ;
         s->floorOriginOffset = floorGeometry->originOffset;
+    } else {
+        // You can't draw a shadow with no floor under you.
+        return 1;
     }
 
     if (overwriteSolidity) {
@@ -311,7 +353,7 @@ void make_shadow_vertex_at_xyz(Vtx *vertices, s8 index, f32 relX, f32 relY, f32 
         vtxY += 5;
         vtxZ += 5;
     }
-    make_vertex(vertices, index, vtxX, vtxY, vtxZ, textureX << 5, textureY << 5, 255, 255, 255,
+    make_vertex(vertices, index, vtxX, vtxY, vtxZ, (u16)textureX << 5, (u16)textureY << 5, 255, 255, 255,
                 alpha // shadows are black
     );
 }
@@ -429,7 +471,7 @@ void make_shadow_vertex(Vtx *vertices, s8 index, struct Shadow s, s8 shadowVerte
     f32 relX, relY, relZ;
 
     u8 solidity = s.solidity;
-    if (gShadowAboveWaterOrLava != 0) {
+    if (gShadowAboveWaterOrLava) {
         solidity = 200;
     }
 
@@ -471,7 +513,11 @@ void add_shadow_to_display_list(Gfx *displayListHead, Vtx *verts, s8 shadowVerte
             gSPDisplayList(displayListHead++, dl_shadow_circle);
             break;
         case SHADOW_SHAPE_SQUARE:
-            gSPDisplayList(displayListHead++, dl_shadow_square) break;
+            gSPDisplayList(displayListHead++, dl_shadow_square);
+            break;
+        case SHADOW_SHAPE_SPIKE_EXT:
+            gSPDisplayList(displayListHead++, dl_shadow_spike_ext);
+            break;
     }
     switch (shadowVertexType) {
         case SHADOW_WITH_9_VERTS:
@@ -523,30 +569,16 @@ void linearly_interpolate_solidity_negative(struct Shadow *s, u8 initialSolidity
 /**
  * Change a shadow's solidity based on the player's current animation frame.
  */
-s8 correct_shadow_solidity_for_animations(s32 isLuigi, u8 initialSolidity, struct Shadow *shadow) {
+s8 correct_shadow_solidity_for_animations(s32 playerIndex, u8 initialSolidity, struct Shadow *shadow) {
     struct Object *player;
     s8 ret;
     s16 animFrame;
 
-    switch (isLuigi) {
-        case 0:
-            player = gMarioObject;
-            break;
-        case 1:
-            /**
-             * This is evidence of a removed second player, likely Luigi.
-             * This variable lies in memory just after the gMarioObject and
-             * has the same type of shadow that Mario does. The `isLuigi`
-             * variable is never 1 in the game. Note that since this was a
-             * switch-case, not an if-statement, the programmers possibly
-             * intended there to be even more than 2 characters.
-             */
-            player = gLuigiObject;
-            break;
-    }
+    extern struct MarioState gMarioStates[];
+    player = gMarioStates[playerIndex].marioObj;
 
-    animFrame = player->header.gfx.unk38.animFrame;
-    switch (player->header.gfx.unk38.animID) {
+    animFrame = player->header.gfx.animInfo.animFrame;
+    switch (player->header.gfx.animInfo.animID) {
         case MARIO_ANIM_IDLE_ON_LEDGE:
             ret = SHADOW_SOLIDITY_NO_SHADOW;
             break;
@@ -592,7 +624,7 @@ void correct_lava_shadow_height(struct Shadow *s) {
  * Create a shadow under a player, correcting that shadow's opacity during
  * appropriate animations and other states.
  */
-Gfx *create_shadow_player(f32 xPos, f32 yPos, f32 zPos, s16 shadowScale, u8 solidity, s32 isLuigi) {
+Gfx *create_shadow_player(f32 xPos, f32 yPos, f32 zPos, s16 shadowScale, u8 solidity, s32 playerIndex) {
     Vtx *verts;
     Gfx *displayList;
     struct Shadow shadow;
@@ -612,7 +644,7 @@ Gfx *create_shadow_player(f32 xPos, f32 yPos, f32 zPos, s16 shadowScale, u8 soli
         }
     }
 
-    switch (correct_shadow_solidity_for_animations(isLuigi, solidity, &shadow)) {
+    switch (correct_shadow_solidity_for_animations(playerIndex, solidity, &shadow)) {
         case SHADOW_SOLIDITY_NO_SHADOW:
             return NULL;
             break;
@@ -627,8 +659,8 @@ Gfx *create_shadow_player(f32 xPos, f32 yPos, f32 zPos, s16 shadowScale, u8 soli
         return NULL;
     }
 
-    verts = alloc_display_list(9 * sizeof(Vtx));
-    displayList = alloc_display_list(5 * sizeof(Gfx));
+    verts = shadow_get_or_alloc_verts(9);
+    displayList = shadow_get_or_alloc_display_list(5);
     if (verts == NULL || displayList == NULL) {
         return NULL;
     }
@@ -655,8 +687,8 @@ Gfx *create_shadow_circle_9_verts(f32 xPos, f32 yPos, f32 zPos, s16 shadowScale,
         return NULL;
     }
 
-    verts = alloc_display_list(9 * sizeof(Vtx));
-    displayList = alloc_display_list(5 * sizeof(Gfx));
+    verts = shadow_get_or_alloc_verts(9);
+    displayList = shadow_get_or_alloc_display_list(5);
 
     if (verts == NULL || displayList == NULL) {
         return 0;
@@ -681,8 +713,8 @@ Gfx *create_shadow_circle_4_verts(f32 xPos, f32 yPos, f32 zPos, s16 shadowScale,
         return NULL;
     }
 
-    verts = alloc_display_list(4 * sizeof(Vtx));
-    displayList = alloc_display_list(5 * sizeof(Gfx));
+    verts = shadow_get_or_alloc_verts(4);
+    displayList = shadow_get_or_alloc_display_list(5);
 
     if (verts == NULL || displayList == NULL) {
         return 0;
@@ -708,14 +740,14 @@ Gfx *create_shadow_circle_assuming_flat_ground(f32 xPos, f32 yPos, f32 zPos, s16
     f32 floorHeight = find_floor_height_and_data(xPos, yPos, zPos, &dummy);
     f32 radius = shadowScale / 2;
 
-    if (floorHeight < -10000.0) {
+    if (floorHeight < gLevelValues.floorLowerLimitShadow) {
         return NULL;
     } else {
         distBelowFloor = floorHeight - yPos;
     }
 
-    verts = alloc_display_list(4 * sizeof(Vtx));
-    displayList = alloc_display_list(5 * sizeof(Gfx));
+    verts = shadow_get_or_alloc_verts(4);
+    displayList = shadow_get_or_alloc_display_list(5);
 
     if (verts == NULL || displayList == NULL) {
         return 0;
@@ -731,12 +763,40 @@ Gfx *create_shadow_circle_assuming_flat_ground(f32 xPos, f32 yPos, f32 zPos, s16
 }
 
 /**
+ * Create a spike shadow composed of 4 vertices.
+ */
+Gfx *create_shadow_spike_ext(f32 xPos, f32 yPos, f32 zPos, s16 shadowScale, u8 solidity) {
+    Vtx *verts;
+    Gfx *displayList;
+    struct Shadow shadow;
+    s32 i;
+
+    if (init_shadow(&shadow, xPos, yPos, zPos, shadowScale, solidity) != 0) {
+        return NULL;
+    }
+
+    verts = shadow_get_or_alloc_verts(4);
+    displayList = shadow_get_or_alloc_display_list(5);
+
+    if (verts == NULL || displayList == NULL) {
+        return 0;
+    }
+
+    for (i = 0; i < 4; i++) {
+        make_shadow_vertex(verts, i, shadow, SHADOW_WITH_4_VERTS);
+    }
+    add_shadow_to_display_list(displayList, verts, SHADOW_WITH_4_VERTS, SHADOW_SHAPE_SPIKE_EXT);
+    return displayList;
+}
+
+/**
  * Create a rectangular shadow composed of 4 vertices. This assumes the ground
  * underneath the shadow is totally flat.
  */
 Gfx *create_shadow_rectangle(f32 halfWidth, f32 halfLength, f32 relY, u8 solidity) {
-    Vtx *verts = alloc_display_list(4 * sizeof(Vtx));
-    Gfx *displayList = alloc_display_list(5 * sizeof(Gfx));
+    Vtx *verts = shadow_get_or_alloc_verts(4);
+    Gfx *displayList = shadow_get_or_alloc_display_list(5);
+
     f32 frontLeftX, frontLeftZ, frontRightX, frontRightZ, backLeftX, backLeftZ, backRightX, backRightZ;
 
     if (verts == NULL || displayList == NULL) {
@@ -767,12 +827,12 @@ s32 get_shadow_height_solidity(f32 xPos, f32 yPos, f32 zPos, f32 *shadowHeight, 
     f32 waterLevel;
     *shadowHeight = find_floor_height_and_data(xPos, yPos, zPos, &dummy);
 
-    if (*shadowHeight < -10000.0) {
+    if (*shadowHeight < gLevelValues.floorLowerLimitShadow) {
         return 1;
     } else {
         waterLevel = find_water_level(xPos, zPos);
 
-        if (waterLevel < -10000.0) {
+        if (waterLevel < gLevelValues.floorLowerLimitShadow) {
             // Dead if-statement. There may have been an assert here.
         } else if (yPos >= waterLevel && waterLevel >= *shadowHeight) {
             gShadowAboveWaterOrLava = TRUE;
@@ -855,7 +915,14 @@ Gfx *create_shadow_below_xyz(f32 xPos, f32 yPos, f32 zPos, s16 shadowScale, u8 s
                              s8 shadowType) {
     Gfx *displayList = NULL;
     struct Surface *pfloor;
-    find_floor(xPos, yPos, zPos, &pfloor);
+    f32 height = find_floor(xPos, yPos, zPos, &pfloor);
+
+    // if we're interpolating and the shadow isn't valid, just give up
+    if (gRenderingInterpolated) {
+        if (height <= gLevelValues.floorLowerLimit || pfloor == NULL) {
+            return gShadowInterpCurrent->gfx;
+        }
+    }
 
     gShadowAboveWaterOrLava = FALSE;
     gMarioOnIceOrCarpet = 0;
@@ -877,6 +944,9 @@ Gfx *create_shadow_below_xyz(f32 xPos, f32 yPos, f32 zPos, s16 shadowScale, u8 s
             displayList = create_shadow_circle_assuming_flat_ground(xPos, yPos, zPos, shadowScale,
                                                                     shadowSolidity);
             break;
+        case SHADOW_SPIKE_EXT:
+            displayList = create_shadow_spike_ext(xPos, yPos, zPos, shadowScale, shadowSolidity);
+            break;
         case SHADOW_SQUARE_PERMANENT:
             displayList =
                 create_shadow_square(xPos, yPos, zPos, shadowScale, shadowSolidity, shadowType);
@@ -891,7 +961,7 @@ Gfx *create_shadow_below_xyz(f32 xPos, f32 yPos, f32 zPos, s16 shadowScale, u8 s
             break;
         case SHADOW_CIRCLE_PLAYER:
             displayList = create_shadow_player(xPos, yPos, zPos, shadowScale, shadowSolidity,
-                                               /* isLuigi */ FALSE);
+                                               /* playerIndex */ 0);
             break;
         default:
             displayList = create_shadow_hardcoded_rectangle(xPos, yPos, zPos, shadowScale,

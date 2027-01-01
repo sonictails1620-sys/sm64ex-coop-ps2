@@ -24,6 +24,36 @@ static struct ObjectHitbox sBigBullyHitbox = {
     /* hurtboxHeight:     */ 225,
 };
 
+static u8 bhv_bully_ignore_if_true(void) {
+    return (o->oAction == BULLY_ACT_LAVA_DEATH) || (o->oAction == BULLY_ACT_DEATH_PLANE_DEATH);
+}
+
+static void bhv_bully_override_ownership(u8* shouldOverride, u8* shouldOwn) {
+    if ((o->oAction == BULLY_ACT_LAVA_DEATH) || (o->oAction == BULLY_ACT_DEATH_PLANE_DEATH) || (o->oIntangibleTimer != 0)) {
+        *shouldOverride = TRUE;
+        *shouldOwn = FALSE;
+    } else {
+        *shouldOverride = FALSE;
+    }
+}
+
+static void bhv_bully_network_init(void) {
+    struct SyncObject* so = sync_object_init(o, 4000.0f);
+    if (so) {
+        sync_object_init_field(o, &o->oFlags);
+        sync_object_init_field(o, &o->oBullyKBTimerAndMinionKOCounter);
+        sync_object_init_field(o, &o->oForwardVel);
+        sync_object_init_field(o, &o->oBullyPrevX);
+        sync_object_init_field(o, &o->oBullyPrevY);
+        sync_object_init_field(o, &o->oBullyPrevZ);
+        sync_object_init_field(o, &o->oBullyMarioCollisionAngle);
+        sync_object_init_field(o, &o->oBullyLastNetworkPlayerIndex);
+        so->syncDeathEvent = FALSE;
+        so->ignore_if_true = bhv_bully_ignore_if_true;
+        so->override_ownership = bhv_bully_override_ownership;
+    }
+}
+
 void bhv_small_bully_init(void) {
     cur_obj_init_animation(0);
 
@@ -33,8 +63,14 @@ void bhv_small_bully_init(void) {
     o->oGravity = 4.0;
     o->oFriction = 0.91;
     o->oBuoyancy = 1.3;
+    
+    // We only set this here so it has a set value just in case.
+    // A mod may make a small bully spawn a star.
+    // For whatever reason that may be.
+    o->oBullyLastNetworkPlayerIndex = UNKNOWN_GLOBAL_INDEX;
 
     obj_set_hitbox(o, &sSmallBullyHitbox);
+    bhv_bully_network_init();
 }
 
 void bhv_big_bully_init(void) {
@@ -47,22 +83,46 @@ void bhv_big_bully_init(void) {
     o->oGravity = 5.0;
     o->oFriction = 0.93;
     o->oBuoyancy = 1.3;
+    
+    // We haven't interacted with a player yet.
+    // We also don't sync this as not only is it not required
+    // but it also is only set for an interaction.
+    // Therefore this object must already be loaded for it to be set
+    // and if it wasn't. You couldn't of possibly been the one
+    // who last interacted to begin with.
+    o->oBullyLastNetworkPlayerIndex = UNKNOWN_GLOBAL_INDEX;
 
     obj_set_hitbox(o, &sBigBullyHitbox);
+    bhv_bully_network_init();
+
+    if (gCurrCourseNum == COURSE_LLL) {
+        spawn_object_abs_with_rot(o, 0, MODEL_NONE, bhvLllTumblingBridge, 0, 154, -5631, 0, 0, 0);
+        struct Object* lllTumblingBridge = cur_obj_nearest_object_with_behavior(bhvLllTumblingBridge);
+        if (lllTumblingBridge != NULL) { lllTumblingBridge->oIntangibleTimer = -1; }
+    }
 }
 
 void bully_check_mario_collision(void) {
-    if (o->oInteractStatus & INT_STATUS_INTERACTED) {
-        if (o->oBehParams2ndByte == BULLY_BP_SIZE_SMALL)
+    if (
+#ifdef VERSION_SH
+    o->oAction != BULLY_ACT_LAVA_DEATH && o->oAction != BULLY_ACT_DEATH_PLANE_DEATH &&
+#endif
+    o->oInteractStatus & INT_STATUS_INTERACTED) {
+        if (o->oBehParams2ndByte == BULLY_BP_SIZE_SMALL) {
             cur_obj_play_sound_2(SOUND_OBJ2_BULLY_ATTACKED);
-        else
+        } else {
             cur_obj_play_sound_2(SOUND_OBJ2_LARGE_BULLY_ATTACKED);
+        }
 
         o->oInteractStatus &= ~INT_STATUS_INTERACTED;
         o->oAction = BULLY_ACT_KNOCKBACK;
         o->oFlags &= ~0x8; /* bit 3 */
         cur_obj_init_animation(3);
         o->oBullyMarioCollisionAngle = o->oMoveAngleYaw;
+
+        // Get the player who interacted with us.
+        struct MarioState *player = nearest_interacting_mario_state_to_object(o);
+        o->oBullyLastNetworkPlayerIndex = gNetworkPlayers[player->playerIndex].globalIndex;
     }
 }
 
@@ -71,17 +131,21 @@ void bully_act_chase_mario(void) {
     f32 posY = o->oPosY;
     f32 homeZ = o->oHomeZ;
 
+    struct Object* player = nearest_player_to_object(o);
+
     if (o->oTimer < 10) {
         o->oForwardVel = 3.0;
-        obj_turn_toward_object(o, gMarioObject, 16, 4096);
+        obj_turn_toward_object(o, player, 16, 4096);
     } else if (o->oBehParams2ndByte == BULLY_BP_SIZE_SMALL) {
         o->oForwardVel = 20.0;
-        if (o->oTimer >= 31)
+        if (o->oTimer >= 31) {
             o->oTimer = 0;
+        }
     } else {
         o->oForwardVel = 30.0;
-        if (o->oTimer >= 36)
+        if (o->oTimer >= 36) {
             o->oTimer = 0;
+        }
     }
 
     if (!is_point_within_radius_of_mario(homeX, posY, homeZ, 1000)) {
@@ -91,14 +155,16 @@ void bully_act_chase_mario(void) {
 }
 
 void bully_act_knockback(void) {
+    struct Object* player = nearest_player_to_object(o);
     if (o->oForwardVel < 10.0 && (s32) o->oVelY == 0) {
         o->oForwardVel = 1.0;
         o->oBullyKBTimerAndMinionKOCounter++;
         o->oFlags |= 0x8; /* bit 3 */
         o->oMoveAngleYaw = o->oFaceAngleYaw;
-        obj_turn_toward_object(o, gMarioObject, 16, 1280);
-    } else
-        o->header.gfx.unk38.animFrame = 0;
+        obj_turn_toward_object(o, player, 16, 1280);
+    } else {
+        o->header.gfx.animInfo.animFrame = 0;
+    }
 
     if (o->oBullyKBTimerAndMinionKOCounter == 18) {
         o->oAction = BULLY_ACT_CHASE_MARIO;
@@ -139,7 +205,7 @@ void bully_backup_check(s16 collisionFlags) {
 }
 
 void bully_play_stomping_sound(void) {
-    s16 sp26 = o->header.gfx.unk38.animFrame;
+    s16 sp26 = o->header.gfx.animInfo.animFrame;
     switch (o->oAction) {
         case BULLY_ACT_PATROL:
             if (sp26 == 0 || sp26 == 12) {
@@ -170,20 +236,22 @@ void bully_step(void) {
     obj_check_floor_death(collisionFlags, sObjFloor);
 
     if (o->oBullySubtype & BULLY_STYPE_CHILL) {
-        if (o->oPosY < 1030.0f)
+        if (o->oPosY < 1030.0f) {
             o->oAction = BULLY_ACT_LAVA_DEATH;
+        }
     }
 }
 
 void bully_spawn_coin(void) {
     struct Object *coin = spawn_object(o, MODEL_YELLOW_COIN, bhvMovingYellowCoin);
-#ifdef VERSION_JP //TODO: maybe move this ifdef logic to the header?
+#ifdef VERSION_JP // TODO: maybe move this ifdef logic to the header?
     cur_obj_play_sound_2(SOUND_GENERAL_COIN_SPURT);
-#elif VERSION_EU
+#elif defined(VERSION_EU) || defined(VERSION_SH)
     cur_obj_play_sound_2(SOUND_GENERAL_COIN_SPURT_EU);
 #else
     cur_obj_play_sound_2(SOUND_GENERAL_COIN_SPURT_2);
 #endif
+    if (coin == NULL) { return; }
     coin->oForwardVel = 10.0f;
     coin->oVelY = 100.0f;
     coin->oPosY = o->oPosY + 310.0f;
@@ -199,12 +267,17 @@ void bully_act_level_death(void) {
         } else {
             spawn_mist_particles();
 
-            if (o->oBullySubtype == BULLY_STYPE_CHILL)
-                spawn_default_star(130.0f, 1600.0f, -4335.0f);
-            else {
-                spawn_default_star(0, 950.0f, -6800.0f);
-                spawn_object_abs_with_rot(o, 0, MODEL_NONE, bhvLllTumblingBridge, 0, 154, -5631, 0, 0,
-                                          0);
+            if (o->oBullySubtype == BULLY_STYPE_CHILL) {
+                f32* starPos = gLevelValues.starPositions.ChillBullyStarPos;
+                spawn_networked_default_star(starPos[0], starPos[1], starPos[2], o->oBullyLastNetworkPlayerIndex);
+            } else {
+                f32* starPos = gLevelValues.starPositions.BigBullyTrioStarPos;
+                spawn_networked_default_star(starPos[0], starPos[1], starPos[2], o->oBullyLastNetworkPlayerIndex);
+                struct Object* lllTumblingBridge = cur_obj_nearest_object_with_behavior(bhvLllTumblingBridge);
+                if (lllTumblingBridge != NULL) {
+                    lllTumblingBridge->oIntangibleTimer = 0;
+                    network_send_object(lllTumblingBridge);
+                }
             }
         }
     }
@@ -268,8 +341,10 @@ void bhv_bully_loop(void) {
 void big_bully_spawn_minion(s32 arg0, s32 arg1, s32 arg2, s16 arg3) {
     struct Object *bully =
         spawn_object_abs_with_rot(o, 0, MODEL_BULLY, bhvSmallBully, arg0, arg1, arg2, 0, arg3, 00);
-    bully->oBullySubtype = BULLY_STYPE_MINION;
-    bully->oBehParams2ndByte = BULLY_BP_SIZE_SMALL;
+    if (bully != NULL) {
+        bully->oBullySubtype = BULLY_STYPE_MINION;
+        bully->oBehParams2ndByte = BULLY_BP_SIZE_SMALL;
+    }
 }
 
 void bhv_big_bully_with_minions_init(void) {
@@ -282,21 +357,19 @@ void bhv_big_bully_with_minions_init(void) {
     cur_obj_become_intangible();
 
     o->oAction = BULLY_ACT_INACTIVE;
+    bhv_bully_network_init();
 }
 
 void big_bully_spawn_star(void) {
     if (obj_lava_death() == 1) {
         spawn_mist_particles();
-        spawn_default_star(3700.0f, 600.0f, -5500.0f);
+        f32* starPos = gLevelValues.starPositions.BigBullyStarPos;
+        spawn_networked_default_star(starPos[0], starPos[1], starPos[2], o->oBullyLastNetworkPlayerIndex);
     }
 }
 
 void bhv_big_bully_with_minions_loop(void) {
-#ifdef VERSION_EU
-    s32 collisionFlags;
-#else
     s16 collisionFlags;
-#endif
 
     o->oBullyPrevX = o->oPosX;
     o->oBullyPrevY = o->oPosY;

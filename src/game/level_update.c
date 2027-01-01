@@ -1,4 +1,6 @@
 #include <ultra64.h>
+#include <stdbool.h>
+#include <time.h>
 
 #include "sm64.h"
 #include "seq_ids.h"
@@ -18,7 +20,9 @@
 #include "object_list_processor.h"
 #include "ingame_menu.h"
 #include "obj_behaviors.h"
+#include "object_helpers.h"
 #include "save_file.h"
+#include "hardcoded.h"
 #include "debug_course.h"
 #ifdef VERSION_EU
 #include "memory.h"
@@ -27,18 +31,18 @@
 #endif
 #include "level_table.h"
 #include "course_table.h"
-#include "thread6.h"
+#include "../../include/libc/stdlib.h"
+#include "rumble_init.h"
+#include "game/interaction.h"
 
-#define PLAY_MODE_NORMAL 0
-#define PLAY_MODE_PAUSED 2
-#define PLAY_MODE_CHANGE_AREA 3
-#define PLAY_MODE_CHANGE_LEVEL 4
-#define PLAY_MODE_FRAME_ADVANCE 5
+#include "pc/pc_main.h"
+#include "pc/cliopts.h"
+#include "pc/configfile.h"
+#include "pc/network/network.h"
+#include "pc/djui/djui.h"
+#include "pc/lua/smlua_hooks.h"
 
-#define WARP_TYPE_NOT_WARPING 0
-#define WARP_TYPE_CHANGE_LEVEL 1
-#define WARP_TYPE_CHANGE_AREA 2
-#define WARP_TYPE_SAME_AREA 3
+#include "game/screen_transition.h"
 
 #define WARP_NODE_F0 0xF0
 #define WARP_NODE_DEATH 0xF1
@@ -50,11 +54,22 @@
 
 #define WARP_NODE_CREDITS_MIN 0xF8
 
-#ifdef VERSION_JP
+struct SavedWarpValues gReceiveWarp = { 0 };
+extern s8 sReceivedLoadedActNum;
+u8 gRejectInstantWarp = 0;
+
+s16 gChangeLevel = -1;
+s16 gChangeLevelTransition = -1;
+s16 gChangeActNum = -1;
+
+static bool sFirstCastleGroundsMenu = true;
+
+// TODO: Make these ifdefs better
 const char *credits01[] = { "1GAME DIRECTOR", "SHIGERU MIYAMOTO" };
 const char *credits02[] = { "2ASSISTANT DIRECTORS", "YOSHIAKI KOIZUMI", "TAKASHI TEZUKA" };
 const char *credits03[] = { "2SYSTEM PROGRAMMERS", "YASUNARI NISHIDA", "YOSHINORI TANIMOTO" };
 const char *credits04[] = { "3PROGRAMMERS", "HAJIME YAJIMA", "DAIKI IWAMOTO", "TOSHIO IWAWAKI" };
+#if defined(VERSION_JP) || defined(VERSION_SH)
 const char *credits05[] = { "1CAMERA PROGRAMMER", "TAKUMI KAWAGOE" };
 const char *credits06[] = { "1MARIO FACE PROGRAMMER", "GILES GODDARD" };
 const char *credits07[] = { "2COURSE DIRECTORS", "YOICHI YAMADA", "YASUHISA YAMAMURA" };
@@ -62,6 +77,20 @@ const char *credits08[] = { "2COURSE DESIGNERS", "KENTA USUI", "NAOKI MORI" };
 const char *credits09[] = { "3COURSE DESIGNERS", "YOSHIKI HARUHANA", "MAKOTO MIYANAGA",
                             "KATSUHIKO KANNO" };
 const char *credits10[] = { "1SOUND COMPOSER", "KOJI KONDO" };
+
+#ifdef VERSION_SH
+const char *credits11[] = { "4SOUND EFFECTS", "SOUND PROGRAMMER", "YOJI INAGAKI", "HIDEAKI SHIMIZU" };
+const char *credits12[] = { "23D ANIMATORS", "YOSHIAKI KOIZUMI", "SATORU TAKIZAWA" };
+const char *credits13[] = { "1CG DESIGNER", "MASANAO ARIMOTO" };
+const char *credits14[] = { "3TECHNICAL SUPPORT", "TAKAO SAWANO", "HIROHITO YOSHIMOTO", "HIROTO YADA" };
+const char *credits15[] = { "1TECHNICAL SUPPORT", "SGI. 64PROJECT STAFF" };
+const char *credits16[] = { "2PROGRESS MANAGEMENT", "KIMIYOSHI FUKUI", "KEIZO KATO" };
+const char *credits17[] = { "4MARIO VOICE", "PEACH VOICE", "CHARLES MARTINET", "LESLIE SWAN" };
+const char *credits18[] = { "3SPECIAL THANKS TO", "JYOHO KAIHATUBU", "ALL NINTENDO",
+                            "MARIO CLUB STAFF" };
+const char *credits19[] = { "1PRODUCER", "SHIGERU MIYAMOTO" };
+const char *credits20[] = { "1EXECUTIVE PRODUCER", "HIROSHI YAMAUCHI" };
+#else // VERSION_JP
 const char *credits11[] = { "1SOUND EFFECTS", "YOJI INAGAKI" };
 const char *credits12[] = { "1SOUND PROGRAMMER", "HIDEAKI SHIMIZU" };
 const char *credits13[] = { "23D ANIMATORS", "YOSHIAKI KOIZUMI", "SATORU TAKIZAWA" };
@@ -73,11 +102,8 @@ const char *credits18[] = { "3SPECIAL THANKS TO", "JYOHO KAIHATUBU", "ALL NINTEN
                             "MARIO CLUB STAFF" };
 const char *credits19[] = { "1PRODUCER", "SHIGERU MIYAMOTO" };
 const char *credits20[] = { "1EXECUTIVE PRODUCER", "HIROSHI YAMAUCHI" };
-#else
-const char *credits01[] = { "1GAME DIRECTOR", "SHIGERU MIYAMOTO" };
-const char *credits02[] = { "2ASSISTANT DIRECTORS", "YOSHIAKI KOIZUMI", "TAKASHI TEZUKA" };
-const char *credits03[] = { "2SYSTEM PROGRAMMERS", "YASUNARI NISHIDA", "YOSHINORI TANIMOTO" };
-const char *credits04[] = { "3PROGRAMMERS", "HAJIME YAJIMA", "DAIKI IWAMOTO", "TOSHIO IWAWAKI" };
+#endif
+#else // VERSION_US || VERSION_EU
 const char *credits05[] = {
     "4CAMERA PROGRAMMER", "MARIO FACE PROGRAMMER", "TAKUMI KAWAGOE", "GILES GODDARD"
 }; // US combines camera programmer and Mario face programmer
@@ -149,7 +175,7 @@ struct CreditsEntry sCreditsSequence[] = {
     { LEVEL_NONE, 0, 1, 0, { 0, 0, 0 }, NULL },
 };
 
-struct MarioState gMarioStates[1];
+struct MarioState gMarioStates[MAX_PLAYERS] = { 0 };
 struct HudDisplay gHudDisplay;
 s16 sCurrPlayMode;
 u16 D_80339ECA;
@@ -161,18 +187,24 @@ s16 sDelayedWarpOp;
 s16 sDelayedWarpTimer;
 s16 sSourceWarpNodeId;
 s32 sDelayedWarpArg;
-#ifdef VERSION_EU
+#if defined(VERSION_EU) || defined(VERSION_SH)
 s16 unusedEULevelUpdateBss1;
 #endif
 s8 sTimerRunning;
-s8 gShouldNotPlayCastleMusic;
+s8 gNeverEnteredCastle;
 
 struct MarioState *gMarioState = &gMarioStates[0];
 u8 unused1[4] = { 0 };
-s8 D_8032C9E0 = 0;
+s8 sWarpCheckpointActive = FALSE;
 u8 unused3[4];
 u8 unused4[2];
 
+u32 gControlTimerStartNat = 0;
+u32 gControlTimerStopNat = 0;
+
+u8 level_control_timer_running(void) {
+    return sTimerRunning;
+}
 
 u16 level_control_timer(s32 timerOp) {
     switch (timerOp) {
@@ -180,20 +212,30 @@ u16 level_control_timer(s32 timerOp) {
             gHudDisplay.flags |= HUD_DISPLAY_FLAG_TIMER;
             sTimerRunning = FALSE;
             gHudDisplay.timer = 0;
+            gControlTimerStartNat = 0;
+            gControlTimerStopNat = 0;
             break;
 
         case TIMER_CONTROL_START:
-            sTimerRunning = TRUE;
+            if (!sTimerRunning) {
+                sTimerRunning = TRUE;
+                gControlTimerStartNat = gNetworkAreaTimer;
+            }
             break;
 
         case TIMER_CONTROL_STOP:
-            sTimerRunning = FALSE;
+            if (sTimerRunning) {
+                sTimerRunning = FALSE;
+                gControlTimerStopNat = gNetworkAreaTimer;
+            }
             break;
 
         case TIMER_CONTROL_HIDE:
             gHudDisplay.flags &= ~HUD_DISPLAY_FLAG_TIMER;
             sTimerRunning = FALSE;
             gHudDisplay.timer = 0;
+            gControlTimerStartNat = 0;
+            gControlTimerStopNat = 0;
             break;
     }
 
@@ -242,30 +284,20 @@ void load_level_init_text(u32 arg) {
     s32 gotAchievement;
     u32 dialogID = gCurrentArea->dialog[arg];
 
-    switch (dialogID) {
-        case DIALOG_129:
-            gotAchievement = save_file_get_flags() & SAVE_FLAG_HAVE_VANISH_CAP;
-            break;
-
-        case DIALOG_130:
-            gotAchievement = save_file_get_flags() & SAVE_FLAG_HAVE_METAL_CAP;
-            break;
-
-        case DIALOG_131:
-            gotAchievement = save_file_get_flags() & SAVE_FLAG_HAVE_WING_CAP;
-            break;
-
-        case 255:
-            gotAchievement = TRUE;
-            break;
-
-        default:
-            gotAchievement = save_file_get_star_flags(gCurrSaveFileNum - 1, gCurrCourseNum - 1);
-            break;
+    if (dialogID == gBehaviorValues.dialogs.VanishCourseDialog) {
+        gotAchievement = save_file_get_flags() & SAVE_FLAG_HAVE_VANISH_CAP;
+    } else if (dialogID == gBehaviorValues.dialogs.MetalCourseDialog) {
+        gotAchievement = save_file_get_flags() & SAVE_FLAG_HAVE_METAL_CAP;
+    } else if (dialogID == gBehaviorValues.dialogs.WingCourseDialog) {
+        gotAchievement = save_file_get_flags() & SAVE_FLAG_HAVE_WING_CAP;
+    } else if (dialogID == 255) {
+        gotAchievement = TRUE;
+    } else {
+        gotAchievement = save_file_get_star_flags(gCurrSaveFileNum - 1, gCurrCourseNum - 1);
     }
 
     if (!gotAchievement) {
-        level_set_transition(-1, NULL);
+        //level_set_transition(-1, NULL);
         create_dialog_box(dialogID);
     }
 }
@@ -285,17 +317,17 @@ void set_mario_initial_cap_powerup(struct MarioState *m) {
     switch (capCourseIndex) {
         case COURSE_COTMC - COURSE_CAP_COURSES:
             m->flags |= MARIO_METAL_CAP | MARIO_CAP_ON_HEAD;
-            m->capTimer = 600;
+            m->capTimer = gLevelValues.metalCapDurationCotmc;
             break;
 
         case COURSE_TOTWC - COURSE_CAP_COURSES:
             m->flags |= MARIO_WING_CAP | MARIO_CAP_ON_HEAD;
-            m->capTimer = 1200;
+            m->capTimer = gLevelValues.wingCapDurationTotwc;
             break;
 
         case COURSE_VCUTM - COURSE_CAP_COURSES:
             m->flags |= MARIO_VANISH_CAP | MARIO_CAP_ON_HEAD;
-            m->capTimer = 600;
+            m->capTimer = gLevelValues.vanishCapDurationVcutm;
             break;
     }
 }
@@ -363,34 +395,61 @@ void set_mario_initial_action(struct MarioState *m, u32 spawnType, u32 actionArg
 
 void init_mario_after_warp(void) {
     struct ObjectWarpNode *spawnNode = area_get_warp_node(sWarpDest.nodeId);
+    if (spawnNode == NULL || spawnNode->object == NULL) { spawnNode = &gCurrentArea->warpNodes[0xFA]; }
+    if (spawnNode == NULL || spawnNode->object == NULL) { spawnNode = &gCurrentArea->warpNodes[0x00]; }
+    if (spawnNode == NULL || spawnNode->object == NULL) { return; }
     u32 marioSpawnType = get_mario_spawn_type(spawnNode->object);
 
-    if (gMarioState->action != ACT_UNINITIALIZED) {
-        gPlayerSpawnInfos[0].startPos[0] = (s16) spawnNode->object->oPosX;
-        gPlayerSpawnInfos[0].startPos[1] = (s16) spawnNode->object->oPosY;
-        gPlayerSpawnInfos[0].startPos[2] = (s16) spawnNode->object->oPosZ;
+    if (gMarioState && gMarioState->action != ACT_UNINITIALIZED) {
+        for (s32 i = 0; i < MAX_PLAYERS; i++) {
+            gPlayerSpawnInfos[i].startPos[0] = (s16) spawnNode->object->oPosX;
+            gPlayerSpawnInfos[i].startPos[1] = (s16) spawnNode->object->oPosY;
+            gPlayerSpawnInfos[i].startPos[2] = (s16) spawnNode->object->oPosZ;
 
-        gPlayerSpawnInfos[0].startAngle[0] = 0;
-        gPlayerSpawnInfos[0].startAngle[1] = spawnNode->object->oMoveAngleYaw;
-        gPlayerSpawnInfos[0].startAngle[2] = 0;
+            gPlayerSpawnInfos[i].startAngle[0] = 0;
+            gPlayerSpawnInfos[i].startAngle[1] = spawnNode->object->oMoveAngleYaw;
+            gPlayerSpawnInfos[i].startAngle[2] = 0;
 
-        if (marioSpawnType == MARIO_SPAWN_DOOR_WARP) {
-            init_door_warp(&gPlayerSpawnInfos[0], sWarpDest.arg);
-        }
+            if (marioSpawnType == MARIO_SPAWN_DOOR_WARP) {
+                init_door_warp(&gPlayerSpawnInfos[i], sWarpDest.arg);
+            }
 
-        if (sWarpDest.type == WARP_TYPE_CHANGE_LEVEL || sWarpDest.type == WARP_TYPE_CHANGE_AREA) {
-            gPlayerSpawnInfos[0].areaIndex = sWarpDest.areaIdx;
-            load_mario_area();
+            if (sWarpDest.type == WARP_TYPE_CHANGE_LEVEL || sWarpDest.type == WARP_TYPE_CHANGE_AREA) {
+                gPlayerSpawnInfos[i].areaIndex = sWarpDest.areaIdx;
+                if (i == 0) { load_mario_area(); }
+            }
+
+            // enforce bubble on area change
+            if (gServerSettings.bubbleDeath) {
+                if (i == 0 && gMarioStates[i].numLives == -1) {
+                    mario_set_bubbled(&gMarioStates[i]);
+                    gMarioStates[i].health = 0xFF;
+                }
+            }
         }
 
         init_mario();
         set_mario_initial_action(gMarioState, marioSpawnType, sWarpDest.arg);
 
+        // remove offset from local mario during warps
+        if (sWarpDest.type == WARP_TYPE_SAME_AREA && marioSpawnType != MARIO_SPAWN_DOOR_WARP) {
+            gMarioState[0].pos[0] = (s16)spawnNode->object->oPosX;
+            gMarioState[0].pos[1] = (s16)spawnNode->object->oPosY;
+            gMarioState[0].pos[2] = (s16)spawnNode->object->oPosZ;
+            if (gMarioState[0].marioObj != NULL) {
+                gMarioState[0].marioObj->oPosX = spawnNode->object->oPosX;
+                gMarioState[0].marioObj->oPosY = spawnNode->object->oPosY;
+                gMarioState[0].marioObj->oPosZ = spawnNode->object->oPosZ;
+            }
+        }
+
         gMarioState->interactObj = spawnNode->object;
         gMarioState->usedObj = spawnNode->object;
     }
 
-    reset_camera(gCurrentArea->camera);
+    if (gCurrentArea) {
+        reset_camera(gCurrentArea->camera);
+    }
     sWarpDest.type = WARP_TYPE_NOT_WARPING;
     sDelayedWarpOp = WARP_OP_NONE;
 
@@ -418,8 +477,10 @@ void init_mario_after_warp(void) {
             break;
     }
 
-    if (gCurrDemoInput == NULL) {
-        set_background_music(gCurrentArea->musicParam, gCurrentArea->musicParam2, 0);
+    if (gCurrDemoInput == NULL && gMarioState) {
+        if (gCurrentArea) {
+            set_background_music(gCurrentArea->musicParam, gCurrentArea->musicParam2, 0);
+        }
 
         if (gMarioState->flags & MARIO_METAL_CAP) {
             play_cap_music(SEQUENCE_ARGS(4, SEQ_EVENT_METAL_CAP));
@@ -432,7 +493,7 @@ void init_mario_after_warp(void) {
 #ifndef VERSION_JP
         if (gCurrLevelNum == LEVEL_BOB
             && get_current_background_music() != SEQUENCE_ARGS(4, SEQ_LEVEL_SLIDE)
-            && sTimerRunning != 0) {
+            && sTimerRunning) {
             play_music(SEQ_PLAYER_LEVEL, SEQUENCE_ARGS(4, SEQ_LEVEL_SLIDE), 0);
         }
 #endif
@@ -444,15 +505,25 @@ void init_mario_after_warp(void) {
             && sWarpDest.nodeId == 31
 #endif
         )
-            play_sound(SOUND_MENU_MARIO_CASTLE_WARP, gDefaultSoundArgs);
+            play_sound(SOUND_MENU_MARIO_CASTLE_WARP, gGlobalSoundSource);
 #ifndef VERSION_JP
         if (sWarpDest.levelNum == LEVEL_CASTLE_GROUNDS && sWarpDest.areaIdx == 1
             && (sWarpDest.nodeId == 7 || sWarpDest.nodeId == 10 || sWarpDest.nodeId == 20
                 || sWarpDest.nodeId == 30)) {
-            play_sound(SOUND_MENU_MARIO_CASTLE_WARP, gDefaultSoundArgs);
+            play_sound(SOUND_MENU_MARIO_CASTLE_WARP, gGlobalSoundSource);
         }
 #endif
     }
+
+    if (gNetworkPlayerLocal != NULL) {
+        network_player_update_course_level(gNetworkPlayerLocal, gCurrCourseNum, gCurrActStarNum, gCurrLevelNum, gCurrAreaIndex);
+    }
+
+    if (gMarioState->health <= 0x110) {
+        gMarioState->health = 0x880;
+    }
+
+    smlua_call_event_hooks(HOOK_ON_WARP);
 }
 
 // used for warps inside one level
@@ -499,12 +570,23 @@ void warp_credits(void) {
 
     load_area(sWarpDest.areaIdx);
 
-    vec3s_set(gPlayerSpawnInfos[0].startPos, gCurrCreditsEntry->marioPos[0],
-              gCurrCreditsEntry->marioPos[1], gCurrCreditsEntry->marioPos[2]);
+    if (gCurrCreditsEntry == NULL) {
+        gCurrCreditsEntry = &sCreditsSequence[0];
+    }
 
-    vec3s_set(gPlayerSpawnInfos[0].startAngle, 0, 0x100 * gCurrCreditsEntry->marioAngle, 0);
+    if ((gCurrCreditsEntry != NULL) && (gCurrCreditsEntry->levelNum == gLevelValues.skipCreditsAt)) {
+        lvl_skip_credits();
+        return;
+    }
 
-    gPlayerSpawnInfos[0].areaIndex = sWarpDest.areaIdx;
+    for (s32 i = 0; i < MAX_PLAYERS; i++) {
+        vec3s_set(gPlayerSpawnInfos[i].startPos, gCurrCreditsEntry->marioPos[0],
+                  gCurrCreditsEntry->marioPos[1], gCurrCreditsEntry->marioPos[2]);
+
+        vec3s_set(gPlayerSpawnInfos[i].startAngle, 0, 0x100 * gCurrCreditsEntry->marioAngle, 0);
+
+        gPlayerSpawnInfos[i].areaIndex = sWarpDest.areaIdx;
+    }
 
     load_mario_area();
     init_mario();
@@ -527,40 +609,65 @@ void check_instant_warp(void) {
     s16 cameraAngle;
     struct Surface *floor;
 
+    if (gRejectInstantWarp > 0) {
+        gRejectInstantWarp--;
+    }
+
     if (gCurrLevelNum == LEVEL_CASTLE
         && save_file_get_total_star_count(gCurrSaveFileNum - 1, COURSE_MIN - 1, COURSE_MAX - 1) >= 70) {
         return;
     }
 
-    if ((floor = gMarioState->floor) != NULL) {
+    if ((floor = gMarioStates[0].floor) != NULL) {
         s32 index = floor->type - SURFACE_INSTANT_WARP_1B;
         if (index >= INSTANT_WARP_INDEX_START && index < INSTANT_WARP_INDEX_STOP
             && gCurrentArea->instantWarps != NULL) {
             struct InstantWarp *warp = &gCurrentArea->instantWarps[index];
-
             if (warp->id != 0) {
-                gMarioState->pos[0] += warp->displacement[0];
-                gMarioState->pos[1] += warp->displacement[1];
-                gMarioState->pos[2] += warp->displacement[2];
+                if (gRejectInstantWarp > 0) {
+                    vec3f_copy(gMarioStates[0].pos, gMarioStates[0].nonInstantWarpPos);
+                    //vec3f_mul(gMarioStates[0].vel, -0.8f);
+                    return;
+                }
+                mario_drop_held_object(&gMarioStates[0]);
+                u8 changeOfArea = (gCurrAreaIndex != warp->area);
+                gMarioStates[0].pos[0] += warp->displacement[0];
+                gMarioStates[0].pos[1] += warp->displacement[1];
+                gMarioStates[0].pos[2] += warp->displacement[2];
+                vec3f_copy(gMarioStates[0].nonInstantWarpPos, gMarioStates[0].pos);
 
-                gMarioState->marioObj->oPosX = gMarioState->pos[0];
-                gMarioState->marioObj->oPosY = gMarioState->pos[1];
-                gMarioState->marioObj->oPosZ = gMarioState->pos[2];
+                if (changeOfArea) {
+                    for (s32 i = 0; i < MAX_PLAYERS; i++) {
+                        gMarioStates[i].marioObj->oIntangibleTimer = 30;
+                    }
+                }
 
-                cameraAngle = gMarioState->area->camera->yaw;
+                gMarioStates[0].marioObj->oPosX = gMarioStates[0].pos[0];
+                gMarioStates[0].marioObj->oPosY = gMarioStates[0].pos[1];
+                gMarioStates[0].marioObj->oPosZ = gMarioStates[0].pos[2];
 
+                cameraAngle = gMarioStates[0].area->camera->yaw;
                 change_area(warp->area);
-                gMarioState->area = gCurrentArea;
+
+                for (s32 i = 0; i < MAX_PLAYERS; i++) {
+                    gMarioStates[i].area = gCurrentArea;
+                }
 
                 warp_camera(warp->displacement[0], warp->displacement[1], warp->displacement[2]);
+                gMarioStates[0].area->camera->yaw = cameraAngle;
 
-                gMarioState->area->camera->yaw = cameraAngle;
+                return;
             }
         }
     }
+    vec3f_copy(gMarioStates[0].nonInstantWarpPos, gMarioStates[0].pos);
 }
 
 s16 music_changed_through_warp(s16 arg) {
+    if (arg == 0) {
+        return false;
+    }
+
     struct ObjectWarpNode *warpNode = area_get_warp_node(arg);
     s16 levelNum = warpNode->node.destLevel & 0x7F;
 
@@ -648,35 +755,42 @@ struct WarpNode *get_painting_warp_node(void) {
     return warpNode;
 }
 
+static void initiate_painting_warp_node(struct WarpNode *pWarpNode) {
+    struct WarpNode warpNode = *pWarpNode;
+
+    if (!(warpNode.destLevel & 0x80)) {
+        sWarpCheckpointActive = check_warp_checkpoint(&warpNode);
+    }
+
+    initiate_warp(warpNode.destLevel & 0x7F, warpNode.destArea, warpNode.destNode, 0);
+    check_if_should_set_warp_checkpoint(&warpNode);
+
+    play_transition_after_delay(WARP_TRANSITION_FADE_INTO_COLOR, 30, 255, 255, 255, 45);
+    level_set_transition(74, basic_update);
+
+    play_sound(SOUND_MENU_STAR_SOUND, gGlobalSoundSource);
+    fadeout_music(398);
+    queue_rumble_data(80, 70);
+    func_sh_8024C89C(1);
+}
+
 /**
  * Check is Mario has entered a painting, and if so, initiate a warp.
  */
 void initiate_painting_warp(void) {
-    if (gCurrentArea->paintingWarpNodes != NULL && gMarioState->floor != NULL) {
-        struct WarpNode warpNode;
+    if (gCurrentArea != NULL && gCurrentArea->paintingWarpNodes != NULL && gMarioState->floor != NULL) {
         struct WarpNode *pWarpNode = get_painting_warp_node();
 
         if (pWarpNode != NULL) {
             if (gMarioState->action & ACT_FLAG_INTANGIBLE) {
                 play_painting_eject_sound();
             } else if (pWarpNode->id != 0) {
-                warpNode = *pWarpNode;
-
-                if (!(warpNode.destLevel & 0x80)) {
-                    D_8032C9E0 = check_warp_checkpoint(&warpNode);
-                }
-
-                initiate_warp(warpNode.destLevel & 0x7F, warpNode.destArea, warpNode.destNode, 0);
-                check_if_should_set_warp_checkpoint(&warpNode);
-
-                play_transition_after_delay(WARP_TRANSITION_FADE_INTO_COLOR, 30, 255, 255, 255, 45);
-                level_set_transition(74, basic_update);
+                initiate_painting_warp_node(pWarpNode);
 
                 set_mario_action(gMarioState, ACT_DISAPPEARED, 0);
-
                 gMarioState->marioObj->header.gfx.node.flags &= ~GRAPH_RENDER_ACTIVE;
 
-                play_sound(SOUND_MENU_STAR_SOUND, gDefaultSoundArgs);
+                play_sound(SOUND_MENU_STAR_SOUND, gGlobalSoundSource);
                 fadeout_music(398);
 #ifdef VERSION_SH
                 queue_rumble_data(80, 70);
@@ -687,12 +801,16 @@ void initiate_painting_warp(void) {
     }
 }
 
+
 /**
  * If there is not already a delayed warp, schedule one. The source node is
  * based on the warp operation and sometimes Mario's used object.
  * Return the time left until the delayed warp is initiated.
  */
 s16 level_trigger_warp(struct MarioState *m, s32 warpOp) {
+    // only allow for local player
+    if (m != &gMarioStates[0]) { return 0; }
+
     s32 val04 = TRUE;
 
     if (sDelayedWarpOp == WARP_OP_NONE) {
@@ -702,8 +820,7 @@ s16 level_trigger_warp(struct MarioState *m, s32 warpOp) {
 
         switch (warpOp) {
             case WARP_OP_DEMO_NEXT:
-            case WARP_OP_DEMO_END:
-                do {sDelayedWarpTimer = 20;} while (0);
+            case WARP_OP_DEMO_END: sDelayedWarpTimer = 20; // Must be one line to match on -O2
                 sSourceWarpNodeId = WARP_NODE_F0;
                 gSavedCourseNum = COURSE_NONE;
                 val04 = FALSE;
@@ -726,19 +843,27 @@ s16 level_trigger_warp(struct MarioState *m, s32 warpOp) {
                 break;
 
             case WARP_OP_DEATH:
-                if (m->numLives == 0) {
+                m->numLives--;
+                if (m->numLives <= -1) {
                     sDelayedWarpOp = WARP_OP_GAME_OVER;
                 }
                 sDelayedWarpTimer = 48;
                 sSourceWarpNodeId = WARP_NODE_DEATH;
                 play_transition(WARP_TRANSITION_FADE_INTO_BOWSER, 0x30, 0x00, 0x00, 0x00);
-                play_sound(SOUND_MENU_BOWSER_LAUGH, gDefaultSoundArgs);
+                play_sound(SOUND_MENU_BOWSER_LAUGH, gGlobalSoundSource);
+                break;
+
+            case WARP_OP_EXIT:
+                sSourceWarpNodeId = WARP_NODE_DEATH;
+                sDelayedWarpTimer = 20;
+                play_transition(WARP_TRANSITION_FADE_INTO_CIRCLE, 0x14, 0x00, 0x00, 0x00);
                 break;
 
             case WARP_OP_WARP_FLOOR:
                 sSourceWarpNodeId = WARP_NODE_WARP_FLOOR;
                 if (area_get_warp_node(sSourceWarpNodeId) == NULL) {
-                    if (m->numLives == 0) {
+                    m->numLives--;
+                    if (m->numLives <= -1) {
                         sDelayedWarpOp = WARP_OP_GAME_OVER;
                     } else {
                         sSourceWarpNodeId = WARP_NODE_DEATH;
@@ -748,22 +873,24 @@ s16 level_trigger_warp(struct MarioState *m, s32 warpOp) {
                 play_transition(WARP_TRANSITION_FADE_INTO_CIRCLE, 0x14, 0x00, 0x00, 0x00);
                 break;
 
-            case WARP_OP_UNKNOWN_01: // enter totwc
+            case WARP_OP_LOOK_UP: // enter totwc
                 sDelayedWarpTimer = 30;
                 sSourceWarpNodeId = WARP_NODE_F2;
                 play_transition(WARP_TRANSITION_FADE_INTO_COLOR, 0x1E, 0xFF, 0xFF, 0xFF);
 #ifndef VERSION_JP
-                play_sound(SOUND_MENU_STAR_SOUND, gDefaultSoundArgs);
+                play_sound(SOUND_MENU_STAR_SOUND, gGlobalSoundSource);
 #endif
                 break;
 
-            case WARP_OP_UNKNOWN_02: // bbh enter
+            case WARP_OP_SPIN_SHRINK: // bbh enter
+                if (m->usedObj == NULL) { break; }
                 sDelayedWarpTimer = 30;
                 sSourceWarpNodeId = (m->usedObj->oBehParams & 0x00FF0000) >> 16;
                 play_transition(WARP_TRANSITION_FADE_INTO_COLOR, 0x1E, 0xFF, 0xFF, 0xFF);
                 break;
 
             case WARP_OP_TELEPORT:
+                if (m->usedObj == NULL) { break; }
                 sDelayedWarpTimer = 20;
                 sSourceWarpNodeId = (m->usedObj->oBehParams & 0x00FF0000) >> 16;
                 val04 = !music_changed_through_warp(sSourceWarpNodeId);
@@ -771,6 +898,7 @@ s16 level_trigger_warp(struct MarioState *m, s32 warpOp) {
                 break;
 
             case WARP_OP_WARP_DOOR:
+                if (m->usedObj == NULL) { break; }
                 sDelayedWarpTimer = 20;
                 sDelayedWarpArg = m->actionArg;
                 sSourceWarpNodeId = (m->usedObj->oBehParams & 0x00FF0000) >> 16;
@@ -779,6 +907,7 @@ s16 level_trigger_warp(struct MarioState *m, s32 warpOp) {
                 break;
 
             case WARP_OP_WARP_OBJECT:
+                if (m->usedObj == NULL) { break; }
                 sDelayedWarpTimer = 20;
                 sSourceWarpNodeId = (m->usedObj->oBehParams & 0x00FF0000) >> 16;
                 val04 = !music_changed_through_warp(sSourceWarpNodeId);
@@ -831,13 +960,15 @@ void initiate_delayed_warp(void) {
         } else {
             switch (sDelayedWarpOp) {
                 case WARP_OP_GAME_OVER:
-                    save_file_reload();
-                    warp_special(-3);
+                    gChangeLevel = gLevelValues.entryLevel;
+                    gMarioStates[0].numLives = 4;
+                    gMarioStates[0].health = 0x880;
                     break;
 
                 case WARP_OP_CREDITS_END:
                     warp_special(-1);
-                    sound_banks_enable(2, 0x03F0);
+                    sound_banks_enable(SEQ_PLAYER_SFX,
+                                       SOUND_BANKS_ALL & ~SOUND_BANKS_DISABLED_AFTER_CREDITS);
                     break;
 
                 case WARP_OP_DEMO_NEXT:
@@ -846,34 +977,48 @@ void initiate_delayed_warp(void) {
 
                 case WARP_OP_CREDITS_START:
                     gCurrCreditsEntry = &sCreditsSequence[0];
-                    initiate_warp(gCurrCreditsEntry->levelNum, gCurrCreditsEntry->areaIndex,
-                                  WARP_NODE_CREDITS_START, 0);
+
+                    if ((gCurrCreditsEntry != NULL) && (gCurrCreditsEntry->levelNum == gLevelValues.skipCreditsAt)) {
+                        lvl_skip_credits();
+                    } else if (gCurrCreditsEntry != NULL) {
+                        // instance players in the credits
+                        gCurrActStarNum = 99;
+                        gCurrActNum = 99;
+                        initiate_warp(gCurrCreditsEntry->levelNum, gCurrCreditsEntry->areaIndex,
+                                    WARP_NODE_CREDITS_START, 0);
+                    }
                     break;
 
                 case WARP_OP_CREDITS_NEXT:
-                    sound_banks_disable(2, 0x03FF);
+                    sound_banks_disable(SEQ_PLAYER_SFX, SOUND_BANKS_ALL);
 
                     gCurrCreditsEntry += 1;
-                    gCurrActNum = gCurrCreditsEntry->unk02 & 0x07;
-                    if ((gCurrCreditsEntry + 1)->levelNum == LEVEL_NONE) {
-                        destWarpNode = WARP_NODE_CREDITS_END;
-                    } else {
-                        destWarpNode = WARP_NODE_CREDITS_NEXT;
-                    }
 
-                    initiate_warp(gCurrCreditsEntry->levelNum, gCurrCreditsEntry->areaIndex,
-                                  destWarpNode, 0);
+                    if ((gCurrCreditsEntry != NULL) && (gCurrCreditsEntry->levelNum == gLevelValues.skipCreditsAt)) {
+                        lvl_skip_credits();
+                    } else if (gCurrCreditsEntry != NULL) {
+                        gCurrActNum = gCurrCreditsEntry->unk02 & 0x07;
+                        if ((gCurrCreditsEntry + 1)->levelNum == LEVEL_NONE) {
+                            destWarpNode = WARP_NODE_CREDITS_END;
+                        } else {
+                            destWarpNode = WARP_NODE_CREDITS_NEXT;
+                        }
+
+                        initiate_warp(gCurrCreditsEntry->levelNum, gCurrCreditsEntry->areaIndex,
+                                    destWarpNode, 0);
+                    }
                     break;
 
                 default:
                     warpNode = area_get_warp_node(sSourceWarpNodeId);
+                    if (warpNode != NULL) {
+                        initiate_warp(warpNode->node.destLevel & 0x7F, warpNode->node.destArea,
+                                        warpNode->node.destNode, sDelayedWarpArg);
 
-                    initiate_warp(warpNode->node.destLevel & 0x7F, warpNode->node.destArea,
-                                  warpNode->node.destNode, sDelayedWarpArg);
-
-                    check_if_should_set_warp_checkpoint(&warpNode->node);
-                    if (sWarpDest.type != WARP_TYPE_CHANGE_LEVEL) {
-                        level_set_transition(2, NULL);
+                        check_if_should_set_warp_checkpoint(&warpNode->node);
+                        if (sWarpDest.type != WARP_TYPE_CHANGE_LEVEL) {
+                            level_set_transition(2, NULL);
+                        }
                     }
                     break;
             }
@@ -885,7 +1030,7 @@ void update_hud_values(void) {
     if (gCurrCreditsEntry == NULL) {
         s16 numHealthWedges = gMarioState->health > 0 ? gMarioState->health >> 8 : 0;
 
-        if (gCurrCourseNum > 0) {
+        if (gCurrCourseNum >= COURSE_MIN) {
             gHudDisplay.flags |= HUD_DISPLAY_FLAG_COIN_COUNT;
         } else {
             gHudDisplay.flags &= ~HUD_DISPLAY_FLAG_COIN_COUNT;
@@ -919,7 +1064,7 @@ void update_hud_values(void) {
         }
 #else
         if (gMarioState->numCoins > 999) {
-            gMarioState->numLives = (s8) 999; //! Wrong variable
+            gMarioState->numCoins = (s16) 999;
         }
 #endif
 
@@ -928,7 +1073,7 @@ void update_hud_values(void) {
         gHudDisplay.keys = gMarioState->numKeys;
 
         if (numHealthWedges > gHudDisplay.wedges) {
-            play_sound(SOUND_MENU_POWER_METER, gDefaultSoundArgs);
+            play_sound(SOUND_MENU_POWER_METER, gGlobalSoundSource);
         }
         gHudDisplay.wedges = numHealthWedges;
 
@@ -955,6 +1100,8 @@ void basic_update(UNUSED s16 *arg) {
     }
 }
 
+int gPressedStart = 0;
+
 s32 play_mode_normal(void) {
     if (gCurrDemoInput != NULL) {
         print_intro_text();
@@ -963,6 +1110,7 @@ s32 play_mode_normal(void) {
                                gCurrLevelNum == LEVEL_PSS ? WARP_OP_DEMO_END : WARP_OP_DEMO_NEXT);
         } else if (!gWarpTransition.isActive && sDelayedWarpOp == WARP_OP_NONE
                    && (gPlayer1Controller->buttonPressed & START_BUTTON)) {
+            gPressedStart = 1;
             level_trigger_warp(gMarioState, WARP_OP_DEMO_NEXT);
         }
     }
@@ -970,8 +1118,16 @@ s32 play_mode_normal(void) {
     warp_area();
     check_instant_warp();
 
-    if (sTimerRunning && gHudDisplay.timer < 17999) {
-        gHudDisplay.timer += 1;
+    if (sTimerRunning) {
+        gHudDisplay.timer = gNetworkAreaTimer - gControlTimerStartNat;
+        if (gHudDisplay.timer >= 17999) {
+            gHudDisplay.timer = 17999;
+        }
+    } else if (gControlTimerStopNat > 0) {
+        gHudDisplay.timer = gControlTimerStopNat - gControlTimerStartNat;
+        if (gHudDisplay.timer >= 17999) {
+            gHudDisplay.timer = 17999;
+        }
     }
 
     area_update_objects();
@@ -986,20 +1142,28 @@ s32 play_mode_normal(void) {
 
     // If either initiate_painting_warp or initiate_delayed_warp initiated a
     // warp, change play mode accordingly.
-    if (sCurrPlayMode == PLAY_MODE_NORMAL) {
-        if (sWarpDest.type == WARP_TYPE_CHANGE_LEVEL) {
-            set_play_mode(PLAY_MODE_CHANGE_LEVEL);
-        } else if (sTransitionTimer != 0) {
-            set_play_mode(PLAY_MODE_CHANGE_AREA);
-        } else if (pressed_pause()) {
-            lower_background_noise(1);
-#ifdef VERSION_SH
-            cancel_rumble();
-#endif
-            gCameraMovementFlags |= CAM_MOVE_PAUSE_SCREEN;
-            set_play_mode(PLAY_MODE_PAUSED);
+    if (sCurrPlayMode == PLAY_MODE_NORMAL || sCurrPlayMode == PLAY_MODE_PAUSED) {
+        if (gCurrCreditsEntry != NULL && gCurrCreditsEntry != &sCreditsSequence[0]) {
+            // special case for credit warps
+            if (sWarpDest.type == WARP_TYPE_CHANGE_LEVEL) {
+                set_play_mode(PLAY_MODE_CHANGE_LEVEL);
+            } else if (sTransitionTimer != 0) {
+                set_play_mode(PLAY_MODE_CHANGE_AREA);
+            }
+        } else if (!gReceiveWarp.received) {
+            if (sWarpDest.type == WARP_TYPE_CHANGE_LEVEL) {
+                set_play_mode(PLAY_MODE_CHANGE_LEVEL);
+            } else if (sTransitionTimer != 0) {
+                set_play_mode(PLAY_MODE_CHANGE_AREA);
+            } else if (sCurrPlayMode == PLAY_MODE_NORMAL && pressed_pause()) {
+                lower_background_noise(1);
+                cancel_rumble();
+                gCameraMovementFlags |= CAM_MOVE_PAUSE_SCREEN;
+                set_play_mode(PLAY_MODE_PAUSED);
+            }
         }
     }
+
 
     return 0;
 }
@@ -1011,20 +1175,35 @@ s32 play_mode_paused(void) {
         raise_background_noise(1);
         gCameraMovementFlags &= ~CAM_MOVE_PAUSE_SCREEN;
         set_play_mode(PLAY_MODE_NORMAL);
-    } else {
-        // Exit level
-
-        if (gDebugLevelSelect) {
-            fade_into_special_warp(-9, 1);
-        } else {
-            initiate_warp(LEVEL_CASTLE, 1, 0x1F, 0);
-            fade_into_special_warp(0, 0);
-            gSavedCourseNum = COURSE_NONE;
+    } else if (gPauseScreenMode == 2) {
+        bool allowExit = true;
+        smlua_call_event_hooks_bool_param_ret_bool(HOOK_ON_PAUSE_EXIT, false, &allowExit);
+        if (allowExit) {
+            level_trigger_warp(&gMarioStates[0], WARP_OP_EXIT);
+            set_play_mode(PLAY_MODE_NORMAL);
         }
+    } else if (gPauseScreenMode == 3) {
+        bool allowExit = true;
+        smlua_call_event_hooks_bool_param_ret_bool(HOOK_ON_PAUSE_EXIT, true, &allowExit);
+        if (allowExit) {
+            // Exit level
+            if (gDebugLevelSelect) {
+                fade_into_special_warp(-9, 1);
+            } else {
+                initiate_warp(gLevelValues.exitCastleLevel, gLevelValues.exitCastleArea, gLevelValues.exitCastleWarpNode, 0);
+                fade_into_special_warp(0, 0);
+                gSavedCourseNum = COURSE_NONE;
+            }
+            set_play_mode(PLAY_MODE_CHANGE_LEVEL);
+        }
+    } /* else if (gPauseScreenMode == 4) {
+        // We should only be getting "int 4" to here
+        initiate_warp(LEVEL_CASTLE, 1, 0x1F, 0);
+        fade_into_special_warp(0, 0);
+        game_exit();
+    }*/
 
-        gCameraMovementFlags &= ~CAM_MOVE_PAUSE_SCREEN;
-    }
-
+    gCameraMovementFlags &= ~CAM_MOVE_PAUSE_SCREEN;
     return 0;
 }
 
@@ -1061,6 +1240,11 @@ void level_set_transition(s16 length, void (*updateFunction)(s16 *)) {
  * Play the transition and then return to normal play mode.
  */
 s32 play_mode_change_area(void) {
+    // fade out all players
+    for (s32 i = 0; i < MAX_PLAYERS; i++) {
+        gNetworkPlayers[i].fadeOpacity = 0;
+    }
+
     //! This maybe was supposed to be sTransitionTimer == -1? sTransitionUpdate
     // is never set to -1.
     if (sTransitionUpdate == (void (*)(s16 *)) - 1) {
@@ -1073,7 +1257,6 @@ s32 play_mode_change_area(void) {
         sTransitionTimer -= 1;
     }
 
-    //! If sTransitionTimer is -1, this will miss.
     if (sTransitionTimer == 0) {
         sTransitionUpdate = NULL;
         set_play_mode(PLAY_MODE_NORMAL);
@@ -1086,16 +1269,22 @@ s32 play_mode_change_area(void) {
  * Play the transition and then return to normal play mode.
  */
 s32 play_mode_change_level(void) {
+    // fade out all players
+    for (s32 i = 0; i < MAX_PLAYERS; i++) {
+        gNetworkPlayers[i].fadeOpacity = 0;
+    }
+
     if (sTransitionUpdate != NULL) {
         sTransitionUpdate(&sTransitionTimer);
     }
 
-    //! If sTransitionTimer is -1, this will miss.
     if (--sTransitionTimer == -1) {
         gHudDisplay.flags = HUD_DISPLAY_NONE;
         sTransitionTimer = 0;
         sTransitionUpdate = NULL;
-
+        if (gCurrActStarNum != 99) {
+            gCurrActStarNum = 0;
+        }
         if (sWarpDest.type != WARP_TYPE_NOT_WARPING) {
             return sWarpDest.levelNum;
         } else {
@@ -1123,15 +1312,209 @@ static s32 play_mode_unused(void) {
     return 0;
 }
 
+void update_menu_level(void) {
+
+    // figure out level
+    int curLevel = 0;
+    switch (configMenuLevel) {
+        case 0:  curLevel = LEVEL_CASTLE_GROUNDS; break;
+        case 1:  curLevel = LEVEL_BOB;            break;
+        case 2:  curLevel = LEVEL_WF;             break;
+        case 3:  curLevel = LEVEL_WMOTR;          break;
+        case 4:  curLevel = LEVEL_JRB;            break;
+        case 5:  curLevel = LEVEL_SSL;            break;
+        case 6:  curLevel = LEVEL_TTM;            break;
+        case 7:  curLevel = LEVEL_SL;             break;
+        case 8:  curLevel = LEVEL_BBH;            break;
+        case 9:  curLevel = LEVEL_LLL;            break;
+        case 10: curLevel = LEVEL_THI;            break;
+        default: curLevel = LEVEL_CASTLE_GROUNDS; break;
+    }
+
+    // warp to level, this feels buggy
+    if (gCurrLevelNum != curLevel) {
+        if (curLevel == LEVEL_JRB) {
+            gChangeLevel = curLevel;
+            gChangeActNum = 2;
+        } else if (curLevel == LEVEL_THI) {
+            gChangeLevel = LEVEL_THI;
+        } else {
+            gChangeLevel = curLevel;
+            gChangeActNum = 6;
+        }
+    }
+
+    if (gCurrAreaIndex != 2 && gCurrLevelNum == LEVEL_THI) {
+        sWarpDest.type = WARP_TYPE_CHANGE_AREA;
+        sWarpDest.areaIdx = 2;
+        sWarpDest.nodeId = 0x0A;
+    }
+
+    // set sFirstCastleGroundsMenu to false to prevent wall hugging bug
+    if (curLevel != LEVEL_CASTLE_GROUNDS) {
+         sFirstCastleGroundsMenu = false;
+    }
+
+    struct Object *o;
+    // set mario/camera pos
+    switch (gCurrLevelNum) {
+        case LEVEL_CASTLE_GROUNDS:
+            if (!sFirstCastleGroundsMenu) {
+                vec3f_set(gMarioState->pos, -1328, 260, 4664);
+                vec3f_set(gLakituState.curPos, -1328, 390, 6064);
+                gMarioState->faceAngle[1] = 0;
+                gLakituState.nextYaw = gMarioState->faceAngle[1] + 0x8000;
+            }
+            break;
+        case LEVEL_BOB:
+            vec3f_set(gMarioState->pos, 7008, 864, 1943);
+            vec3f_set(gLakituState.curPos, 7909, 1064, 2843);
+            gMarioState->faceAngle[1] = 0x2000;
+
+            // delete all goombas as they interfere with the main menu
+            o = find_object_with_behavior(bhvGoomba);
+            if (o != NULL) {
+                obj_mark_for_deletion(o);
+            }
+            break;
+        case LEVEL_WF:
+            vec3f_set(gMarioState->pos, -2904, 2560, -327);
+            vec3f_set(gLakituState.curPos, -4504, 2760, -777);
+            gMarioState->faceAngle[1] = -15536;
+            break;
+        case LEVEL_WMOTR:
+            vec3f_set(gMarioState->pos, 3548, -2738, 4663);
+            vec3f_set(gLakituState.curPos, 3548, -2438, 6063);
+            gMarioState->faceAngle[1] = 0;
+            break;
+        case LEVEL_JRB:
+            vec3f_set(gMarioState->pos, 3639, 1536, 6202);
+            vec3f_set(gLakituState.curPos, 5039, 1736, 6402);
+            break;
+        case LEVEL_SSL:
+            vec3f_set(gMarioState->pos, -2048, 256, 961);
+            vec3f_set(gLakituState.curPos, -2048, 356, 2461);
+            gMarioState->faceAngle[1] = 0;
+            break;
+        case LEVEL_TTM:
+            vec3f_set(gMarioState->pos, 2488, 1460, 2011);
+            vec3f_set(gLakituState.curPos, 3488, 1763, 3411);
+            gMarioState->faceAngle[1] = 0x1000;
+            break;
+        case LEVEL_SL:
+            vec3f_set(gMarioState->pos, 5494, 1024, 443);
+            vec3f_set(gLakituState.curPos, 6994, 1124, 443);
+            gMarioState->faceAngle[1] = 0x4000;
+            break;
+        case LEVEL_BBH:
+            vec3f_set(gMarioState->pos, 666, -204, 5303);
+            vec3f_set(gLakituState.curPos, 666, -204, 6803);
+            gMarioState->faceAngle[1] = 0;
+
+            // delete all scuttlebugs as they interfere with the main menu
+            o = find_object_with_behavior(bhvScuttlebug);
+            if (o != NULL) {
+                obj_mark_for_deletion(o);
+            }
+            break;
+        case LEVEL_LLL:
+            vec3f_set(gMarioState->pos, -2376, 638, 956);
+            vec3f_set(gLakituState.curPos, -3576, 938, 1576);
+            gMarioState->faceAngle[1] = -0x2800;
+            break;
+        case LEVEL_THI:
+            vec3f_set(gMarioState->pos, -1010, 341, -324);
+            vec3f_set(gLakituState.curPos, -2246, 431, -324);
+            gMarioState->faceAngle[1] = -0x4000;
+
+            // delete all goombas as they interfere with the main menu
+            o = find_object_with_behavior(bhvGoomba);
+            if (o != NULL) {
+                obj_mark_for_deletion(o);
+            }
+            break;
+    }
+
+    gMarioState->health = 0x880;
+    // reset input
+    gMarioState->input = 0;
+    gMarioState->controller->rawStickX = 0;
+    gMarioState->controller->rawStickY = 0;
+    gMarioState->controller->stickX = 0;
+    gMarioState->controller->stickY = 0;
+
+    // figure out music
+    if (!configMenuSound || curLevel == LEVEL_CASTLE_GROUNDS) {
+        reset_volume();
+        disable_background_sound();
+        set_background_music(0, 0x0021, 0);
+    } else {
+        reset_volume();
+        disable_background_sound();
+
+        if (get_current_background_music() == 0x0021) {
+            if (curLevel == LEVEL_JRB) {
+                gChangeLevel = curLevel;
+                gChangeActNum = 2;
+            } else if (curLevel == LEVEL_THI) {
+                gChangeLevel = curLevel;
+                gChangeActNum = 6;
+            } else {
+                gChangeLevel = curLevel;
+                gChangeActNum = 6;
+            }
+        }
+    }
+}
+
 s32 update_level(void) {
-    s32 changeLevel;
+
+    // update main menu level
+    if (gDjuiInMainMenu) {
+        update_menu_level();
+    } else {
+        sFirstCastleGroundsMenu = false;
+    }
+
+    s32 changeLevel = 0;
+
+    if (gChangeLevel != -1) {
+        gHudDisplay.flags = HUD_DISPLAY_NONE;
+        sTransitionTimer = 0;
+        sTransitionUpdate = NULL;
+        changeLevel = gChangeLevel;
+        gChangeLevel = -1;
+        gChangeLevelTransition = -1;
+        return changeLevel;
+    } else if (!gWarpTransition.isActive && sDelayedWarpOp == WARP_OP_NONE && gChangeLevelTransition != -1) {
+        gHudDisplay.flags = HUD_DISPLAY_NONE;
+        sTransitionTimer = 0;
+        sTransitionUpdate = NULL;
+        changeLevel = gChangeLevelTransition;
+        gChangeLevel = -1;
+        gChangeLevelTransition = -1;
+        return changeLevel;
+    }
+
+    if (gCurrentArea != NULL) {
+        gCurrentArea->localAreaTimer++;
+    }
 
     switch (sCurrPlayMode) {
         case PLAY_MODE_NORMAL:
             changeLevel = play_mode_normal();
             break;
         case PLAY_MODE_PAUSED:
-            changeLevel = play_mode_paused();
+#ifdef DEVELOPMENT
+            if (configDisableDevPause) {
+                changeLevel = play_mode_normal();
+            }
+#else
+                changeLevel = play_mode_normal();
+#endif
+            if (sCurrPlayMode == PLAY_MODE_PAUSED) {
+                changeLevel = play_mode_paused();
+            }
             break;
         case PLAY_MODE_CHANGE_AREA:
             changeLevel = play_mode_change_area();
@@ -1153,6 +1536,8 @@ s32 update_level(void) {
 }
 
 s32 init_level(void) {
+    reset_dialog_render_state();
+
     s32 val4 = 0;
 
     set_play_mode(PLAY_MODE_NORMAL);
@@ -1161,13 +1546,25 @@ s32 init_level(void) {
     sTransitionTimer = 0;
     D_80339EE0 = 0;
 
+    for (int i = 0; i < 8; i++) {
+        gSpawnedStarDefault[i] = 0;
+        gSpawnedStarNLE[i] = 0;
+        gSpawnedStarRed[i] = 0;
+        gSpawnedStarHidden[i] = 0;
+    }
+
+    gSpawnedStarDefaultCount = 0;
+    gSpawnedStarNLECount = 0;
+    gSpawnedStarRedCount = 0;
+    gSpawnedStarHiddenCount = 0;
+
     if (gCurrCreditsEntry == NULL) {
         gHudDisplay.flags = HUD_DISPLAY_DEFAULT;
     } else {
         gHudDisplay.flags = HUD_DISPLAY_NONE;
     }
 
-    sTimerRunning = 0;
+    sTimerRunning = FALSE;
 
     if (sWarpDest.type != WARP_TYPE_NOT_WARPING) {
         if (sWarpDest.nodeId >= WARP_NODE_CREDITS_MIN) {
@@ -1186,9 +1583,25 @@ s32 init_level(void) {
 
             if (gCurrDemoInput != NULL) {
                 set_mario_action(gMarioState, ACT_IDLE, 0);
-            } else if (gDebugLevelSelect == 0) {
+            } else if (!gDebugLevelSelect) {
                 if (gMarioState->action != ACT_UNINITIALIZED) {
-                    if (save_file_exists(gCurrSaveFileNum - 1)) {
+                    bool skipIntro = (gNetworkType == NT_NONE || gServerSettings.skipIntro != 0);
+                    if (gDjuiInMainMenu && (gNetworkType == NT_NONE)) {
+                        // pick random main menu level
+                        if (configMenuRandom) {
+                            int lower = 0, upper = 10;
+                            srand(time(0));
+                            int randLevel = (rand() % (upper - lower + 1)) + lower;
+                            configMenuLevel = randLevel;
+                        }
+
+                        if (configMenuLevel == 0 && sFirstCastleGroundsMenu) {
+                            set_mario_action(gMarioState, ACT_INTRO_CUTSCENE, 7);
+                        } else {
+                            set_mario_action(gMarioState, ACT_IDLE, 0);
+                        }
+
+                    } else if (skipIntro || save_file_exists(gCurrSaveFileNum - 1)) {
                         set_mario_action(gMarioState, ACT_IDLE, 0);
                     } else {
                         set_mario_action(gMarioState, ACT_INTRO_CUTSCENE, 0);
@@ -1208,15 +1621,19 @@ s32 init_level(void) {
             set_background_music(gCurrentArea->musicParam, gCurrentArea->musicParam2, 0);
         }
     }
-#ifdef VERSION_SH
+
     if (gCurrDemoInput == NULL) {
         cancel_rumble();
     }
-#endif
 
     if (gMarioState->action == ACT_INTRO_CUTSCENE) {
-        sound_banks_disable(2, 0x0330);
+        sound_banks_disable(SEQ_PLAYER_SFX, SOUND_BANKS_DISABLED_DURING_INTRO_CUTSCENE);
     }
+
+    if (gNetworkPlayerLocal != NULL) {
+        network_player_update_course_level(gNetworkPlayerLocal, gCurrCourseNum, gCurrActStarNum, gCurrLevelNum, gCurrAreaIndex);
+    }
+    smlua_call_event_hooks(HOOK_ON_LEVEL_INIT);
 
     return 1;
 }
@@ -1230,6 +1647,7 @@ s32 lvl_init_or_update(s16 initOrUpdate, UNUSED s32 unused) {
     switch (initOrUpdate) {
         case 0:
             result = init_level();
+
             break;
         case 1:
             result = update_level();
@@ -1259,13 +1677,14 @@ s32 lvl_init_from_save_file(UNUSED s16 arg0, s32 levelNum) {
 #endif
     sWarpDest.type = WARP_TYPE_NOT_WARPING;
     sDelayedWarpOp = WARP_OP_NONE;
-    gShouldNotPlayCastleMusic = !save_file_exists(gCurrSaveFileNum - 1);
+    gNeverEnteredCastle = !save_file_exists(gCurrSaveFileNum - 1) && (gServerSettings.skipIntro == 0);
+    if (gNetworkType == NT_NONE) { gNeverEnteredCastle = true; }
 
     gCurrLevelNum = levelNum;
     gCurrCourseNum = COURSE_NONE;
     gSavedCourseNum = COURSE_NONE;
     gCurrCreditsEntry = NULL;
-    gSpecialTripleJump = 0;
+    gMarioStates[0].specialTripleJump = FALSE;
 
     init_mario_from_save_file();
     disable_warp_checkpoint();
@@ -1277,14 +1696,20 @@ s32 lvl_init_from_save_file(UNUSED s16 arg0, s32 levelNum) {
 }
 
 s32 lvl_set_current_level(UNUSED s16 arg0, s32 levelNum) {
-    s32 val4 = D_8032C9E0;
+    s32 warpCheckpointActive = sWarpCheckpointActive;
 
-    D_8032C9E0 = 0;
+    sWarpCheckpointActive = FALSE;
     gCurrLevelNum = levelNum;
-    gCurrCourseNum = gLevelToCourseNumTable[levelNum - 1];
+    gCurrCourseNum = get_level_course_num(levelNum - 1);
 
-    if (gCurrDemoInput != NULL || gCurrCreditsEntry != NULL || gCurrCourseNum == COURSE_NONE) {
-        return 0;
+    bool foundHook = false;
+    bool hookUseActSelect = false;
+    smlua_call_event_hooks_use_act_select(HOOK_USE_ACT_SELECT, levelNum, &foundHook, &hookUseActSelect);
+
+    if (!foundHook || !hookUseActSelect) {
+        if (gCurrDemoInput != NULL || gCurrCreditsEntry != NULL || gCurrCourseNum == COURSE_NONE) {
+            return 0;
+        }
     }
 
     if (gCurrLevelNum != LEVEL_BOWSER_1 && gCurrLevelNum != LEVEL_BOWSER_2
@@ -1300,11 +1725,19 @@ s32 lvl_set_current_level(UNUSED s16 arg0, s32 levelNum) {
         disable_warp_checkpoint();
     }
 
-    if (gCurrCourseNum > COURSE_STAGES_MAX || val4 != 0) {
+    if (gDjuiInMainMenu) {
         return 0;
     }
 
-    if (gDebugLevelSelect != 0 && gShowProfiler == 0) {
+    if (foundHook) {
+        return hookUseActSelect;
+    }
+
+    if (gCurrCourseNum > COURSE_STAGES_MAX || warpCheckpointActive) {
+        return 0;
+    }
+
+    if (gDebugLevelSelect && !gShowProfiler) {
         return 0;
     }
 
@@ -1315,6 +1748,40 @@ s32 lvl_set_current_level(UNUSED s16 arg0, s32 levelNum) {
  * Play the "thank you so much for to playing my game" sound.
  */
 s32 lvl_play_the_end_screen_sound(UNUSED s16 arg0, UNUSED s32 arg1) {
-    play_sound(SOUND_MENU_THANK_YOU_PLAYING_MY_GAME, gDefaultSoundArgs);
+    play_sound(SOUND_MENU_THANK_YOU_PLAYING_MY_GAME, gGlobalSoundSource);
     return 1;
+}
+
+s32 lvl_exiting_credits(UNUSED s16 arg0, UNUSED s32 arg1) {
+    gCurrActStarNum = 0;
+    gCurrActNum = 0;
+    return 1;
+}
+
+void fake_lvl_init_from_save_file(void) {
+    sWarpDest.type = WARP_TYPE_NOT_WARPING;
+    sDelayedWarpOp = WARP_OP_NONE;
+    gNeverEnteredCastle = !save_file_exists(gCurrSaveFileNum - 1) && (gServerSettings.skipIntro == 0);
+    if (gNetworkType == NT_NONE) { gNeverEnteredCastle = true; }
+
+    gCurrCreditsEntry = NULL;
+    gMarioStates[0].specialTripleJump = false;
+
+    init_mario_from_save_file();
+    disable_warp_checkpoint();
+    save_file_move_cap_to_default_location();
+    select_mario_cam_mode();
+    set_yoshi_as_not_dead();
+    fadeout_music(30);
+
+    gChangeLevel = gLevelValues.entryLevel;
+}
+
+void lvl_skip_credits(void) {
+    gCurrCreditsEntry = NULL;
+    gCurrActStarNum = 0;
+    gCurrActNum = 0;
+    gChangeLevel = gLevelValues.entryLevel;
+    gMarioStates[0].health = 0x880;
+    play_transition(0x09, 0x14, 0x00, 0x00, 0x00);
 }

@@ -4,6 +4,7 @@
 #include "debug.h"
 #include "engine/behavior_script.h"
 #include "engine/surface_collision.h"
+#include "game/level_update.h"
 #include "game_init.h"
 #include "main.h"
 #include "object_constants.h"
@@ -256,7 +257,7 @@ void print_stageinfo(void) {
 void print_string_array_info(const char **strArr) {
     s32 i;
 
-    if (sDebugStringArrPrinted == FALSE) {
+    if (!sDebugStringArrPrinted) {
         sDebugStringArrPrinted += 1; // again, why not = TRUE...
         for (i = 0; i < 8; i++) {
             // sDebugPage is assumed to be 4 or 5 here.
@@ -392,7 +393,7 @@ static void try_change_debug_page(void) {
  * sDebugSysCursor. This is used to adjust enemy and effect behaviors
  * on the fly. (unused)
  */
-#ifndef VERSION_SH
+#ifdef VERSION_SH
 static
 #endif
 void try_modify_debug_controls(void) {
@@ -401,7 +402,7 @@ void try_modify_debug_controls(void) {
     if (gPlayer1Controller->buttonPressed & Z_TRIG) {
         sNoExtraDebug ^= 1;
     }
-    if (!(gPlayer1Controller->buttonDown & (L_TRIG | R_TRIG)) && sNoExtraDebug == FALSE) {
+    if (!(gPlayer1Controller->buttonDown & (L_TRIG | R_TRIG)) && !sNoExtraDebug) {
         sp4 = 1;
         if (gPlayer1Controller->buttonDown & B_BUTTON) {
             sp4 = 100;
@@ -525,7 +526,7 @@ void try_do_mario_debug_object_spawn(void) {
 }
 
 // TODO: figure out what this is
-#ifndef VERSION_SH
+#ifdef VERSION_SH
 static
 #endif
 void debug_print_obj_move_flags(void) {
@@ -567,4 +568,16 @@ void debug_enemy_unknown(s16 *enemyArr) {
     enemyArr[5] = gDebugInfo[DEBUG_PAGE_ENEMYINFO][2];
     enemyArr[6] = gDebugInfo[DEBUG_PAGE_ENEMYINFO][3];
     enemyArr[7] = gDebugInfo[DEBUG_PAGE_ENEMYINFO][4];
+}
+
+void debug_position(f32 x, f32 y, f32 z, bool red) {
+    struct Object* player = gMarioStates[0].marioObj;
+    if (player == NULL) { return; }
+    struct Object* obj = spawn_object(player, red ? MODEL_RED_COIN : MODEL_YELLOW_COIN, bhvSparkle);
+    if (obj != NULL) {
+        obj_scale(obj, 0.25f);
+        obj->oPosX = x;
+        obj->oPosY = y;
+        obj->oPosZ = z;
+    }
 }

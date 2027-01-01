@@ -1,8 +1,10 @@
 #include <ultra64.h>
+#include <string.h>
 
 #include "actors/common1.h"
 #include "area.h"
 #include "audio/external.h"
+#include "behavior_data.h"
 #include "camera.h"
 #include "course_table.h"
 #include "dialog_ids.h"
@@ -14,6 +16,7 @@
 #include "level_update.h"
 #include "levels/castle_grounds/header.h"
 #include "memory.h"
+#include "object_helpers.h"
 #include "print.h"
 #include "save_file.h"
 #include "segment2.h"
@@ -22,6 +25,14 @@
 #include "sm64.h"
 #include "text_strings.h"
 #include "types.h"
+#include "macros.h"
+#include "pc/cheats.h"
+#include "pc/network/network.h"
+#include "pc/djui/djui.h"
+#include "pc/utils/misc.h"
+#ifdef BETTERCAMERA
+#include "bettercamera.h"
+#endif
 
 u16 gDialogColorFadeTimer;
 s8 gLastDialogLineNum;
@@ -33,10 +44,10 @@ s16 gDialogY; // D_8032F69C
 #endif
 s16 gCutsceneMsgXOffset;
 s16 gCutsceneMsgYOffset;
-s8 gRedCoinsCollected;
 
 extern u8 gLastCompletedCourseNum;
 extern u8 gLastCompletedStarNum;
+u8 gLastCollectedStarOrKey = 0;
 
 enum DialogBoxState {
     DIALOG_STATE_OPENING,
@@ -61,7 +72,7 @@ enum DialogMark { DIALOG_MARK_NONE = 0, DIALOG_MARK_DAKUTEN = 1, DIALOG_MARK_HAN
 #define DEFAULT_DIALOG_BOX_ANGLE 90.0f
 #define DEFAULT_DIALOG_BOX_SCALE 19.0f
 
-#if !defined(VERSION_JP) && !defined(VERSION_SH)
+#if defined(VERSION_US) || defined(VERSION_EU)
 u8 gDialogCharWidths[256] = { // TODO: Is there a way to auto generate this?
     7,  7,  7,  7,  7,  7,  7,  7,  7,  7,  6,  6,  6,  6,  6,  6,
     6,  6,  5,  6,  6,  5,  8,  8,  6,  6,  6,  6,  6,  5,  6,  6,
@@ -111,6 +122,76 @@ u8 gMenuHoldKeyIndex = 0;
 u8 gMenuHoldKeyTimer = 0;
 s32 gDialogResponse = 0;
 
+#if !defined(EXTERNAL_DATA) && (defined(VERSION_JP) || defined(VERSION_SH) || defined(VERSION_EU))
+#ifdef VERSION_EU
+#define CHCACHE_BUFLEN (8 * 8)  // EU only converts 8x8
+#else
+#define CHCACHE_BUFLEN (8 * 16) // JP only converts 8x16 or 16x8 characters
+#endif
+// stores char data unpacked from ia1 to ia8 or ia4
+// so that it won't be reconverted every time a character is rendered
+static struct CachedChar { u8 used; u8 data[CHCACHE_BUFLEN]; } charCache[256];
+#endif // VERSION
+
+static Gfx *sDialogOffsetPos;
+static Gfx *sDialogRotationPos;
+static Gfx *sDialogZoomPos;
+
+static f32 sDialogOffset;
+static f32 sDialogOffsetPrev;
+static f32 sDialogScale;
+static f32 sDialogScalePrev;
+static f32 sDialogRotation;
+static f32 sDialogRotationPrev;
+
+void patch_dialog_before(void) {
+    sDialogOffsetPos   = NULL;
+    sDialogRotationPos = NULL;
+    sDialogZoomPos     = NULL;
+}
+
+void patch_dialog_interpolated(f32 delta) {
+    Mtx *matrix;
+
+    if (sDialogOffsetPos != NULL) {
+        matrix = (Mtx *) alloc_display_list(sizeof(Mtx));
+        if (matrix == NULL) { return; }
+        f32 interpOffset = delta_interpolate_f32(sDialogOffsetPrev, sDialogOffset, delta);
+        guTranslate(matrix, 0, interpOffset, 0);
+        gSPMatrix(sDialogOffsetPos, VIRTUAL_TO_PHYSICAL(matrix), G_MTX_MODELVIEW | G_MTX_MUL | G_MTX_NOPUSH);
+    }
+
+    if (sDialogRotationPos != NULL) {
+        matrix = (Mtx *) alloc_display_list(sizeof(Mtx));
+        if (matrix == NULL) { return; }
+
+        f32 interpScale = delta_interpolate_f32(sDialogScalePrev, sDialogScale, delta);
+        guScale(matrix, 1.0 / interpScale, 1.0 / interpScale, 1.0f);
+        gSPMatrix(sDialogRotationPos, VIRTUAL_TO_PHYSICAL(matrix), G_MTX_MODELVIEW | G_MTX_MUL | G_MTX_NOPUSH);
+
+        matrix = (Mtx *) alloc_display_list(sizeof(Mtx));
+        if (matrix == NULL) { return; }
+
+        f32 interpRotation = delta_interpolate_f32(sDialogRotationPrev, sDialogRotation, delta);
+        guRotate(matrix, interpRotation * 4.0f, 0, 0, 1.0f);
+        gSPMatrix((sDialogRotationPos + 1), VIRTUAL_TO_PHYSICAL(matrix), G_MTX_MODELVIEW | G_MTX_MUL | G_MTX_NOPUSH);
+    }
+
+    if (sDialogZoomPos != NULL) {
+        matrix = (Mtx *) alloc_display_list(sizeof(Mtx));
+        if (matrix == NULL) { return; }
+
+        f32 interpScale = delta_interpolate_f32(sDialogScalePrev, sDialogScale, delta);
+        guTranslate(matrix, 65.0 - (65.0 / interpScale), (40.0 / interpScale) - 40, 0);
+        gSPMatrix(sDialogZoomPos, VIRTUAL_TO_PHYSICAL(matrix), G_MTX_MODELVIEW | G_MTX_MUL | G_MTX_NOPUSH);
+
+        matrix = (Mtx *) alloc_display_list(sizeof(Mtx));
+        if (matrix == NULL) { return; }
+
+        guScale(matrix, 1.0 / interpScale, 1.0 / interpScale, 1.0f);
+        gSPMatrix((sDialogZoomPos + 1), VIRTUAL_TO_PHYSICAL(matrix), G_MTX_MODELVIEW | G_MTX_MUL | G_MTX_NOPUSH);
+    }
+}
 
 void create_dl_identity_matrix(void) {
     Mtx *matrix = (Mtx *) alloc_display_list(sizeof(Mtx));
@@ -119,14 +200,7 @@ void create_dl_identity_matrix(void) {
         return;
     }
 
-#ifndef GBI_FLOATS
-    matrix->m[0][0] = 0x00010000;    matrix->m[1][0] = 0x00000000;    matrix->m[2][0] = 0x00000000;    matrix->m[3][0] = 0x00000000;
-    matrix->m[0][1] = 0x00000000;    matrix->m[1][1] = 0x00010000;    matrix->m[2][1] = 0x00000000;    matrix->m[3][1] = 0x00000000;
-    matrix->m[0][2] = 0x00000001;    matrix->m[1][2] = 0x00000000;    matrix->m[2][2] = 0x00000000;    matrix->m[3][2] = 0x00000000;
-    matrix->m[0][3] = 0x00000000;    matrix->m[1][3] = 0x00000001;    matrix->m[2][3] = 0x00000000;    matrix->m[3][3] = 0x00000000;
-#else
     guMtxIdent(matrix);
-#endif
 
     gSPMatrix(gDisplayListHead++, VIRTUAL_TO_PHYSICAL(matrix), G_MTX_MODELVIEW | G_MTX_LOAD | G_MTX_NOPUSH);
     gSPMatrix(gDisplayListHead++, VIRTUAL_TO_PHYSICAL(matrix), G_MTX_PROJECTION | G_MTX_LOAD | G_MTX_NOPUSH);
@@ -197,23 +271,19 @@ void create_dl_ortho_matrix(void) {
     gSPMatrix(gDisplayListHead++, VIRTUAL_TO_PHYSICAL(matrix), G_MTX_PROJECTION | G_MTX_MUL | G_MTX_NOPUSH)
 }
 
-static u8 *alloc_ia8_text_from_i1(u16 *in, s16 width, s16 height) {
+#if defined(VERSION_JP) || defined(VERSION_SH)
+static inline void alloc_ia8_text_from_i1(u8 *out, u16 *in, s16 width, s16 height) {
     s32 inPos;
     u16 bitMask;
-    u8 *out;
+    u16 inWord;
     s16 outPos = 0;
 
-    out = alloc_display_list((u32) width * (u32) height);
-
-    if (out == NULL) {
-        return NULL;
-    }
-
     for (inPos = 0; inPos < (width * height) / 16; inPos++) {
+        inWord = BE_TO_HOST16(in[inPos]);
         bitMask = 0x8000;
 
         while (bitMask != 0) {
-            if (in[inPos] & bitMask) {
+            if (inWord & bitMask) {
                 out[outPos] = 0xFF;
             } else {
                 out[outPos] = 0x00;
@@ -223,9 +293,21 @@ static u8 *alloc_ia8_text_from_i1(u16 *in, s16 width, s16 height) {
             outPos++;
         }
     }
-
-    return out;
 }
+
+static inline u8 *convert_ia8_char(u8 c, u16 *tex, s16 w, s16 h) {
+#ifdef EXTERNAL_DATA
+    return (u8 *)tex; // the data's just a name
+#else
+    if (!tex) return NULL;
+    if (!charCache[c].used) {
+        charCache[c].used = 1;
+        alloc_ia8_text_from_i1(charCache[c].data, tex, w, h);
+    }
+    return charCache[c].data;
+#endif
+}
+#endif
 
 void render_generic_char(u8 c) {
     void **fontLUT;
@@ -238,7 +320,7 @@ void render_generic_char(u8 c) {
     packedTexture = segmented_to_virtual(fontLUT[c]);
 
 #if defined(VERSION_JP) || defined(VERSION_SH)
-    unpackedTexture = alloc_ia8_text_from_i1(packedTexture, 8, 16);
+    unpackedTexture = convert_ia8_char(c, packedTexture, 8, 16);
 
     gDPPipeSync(gDisplayListHead++);
     gDPSetTextureImage(gDisplayListHead++, G_IM_FMT_IA, G_IM_SIZ_8b, 1, VIRTUAL_TO_PHYSICAL(unpackedTexture));
@@ -256,19 +338,11 @@ void render_generic_char(u8 c) {
 }
 
 #ifdef VERSION_EU
-u8 *alloc_ia4_tex_from_i1(u8 *in, s16 width, s16 height) {
+static void alloc_ia4_tex_from_i1(u8 *out, u8 *in, s16 width, s16 height) {
     u32 size = (u32) width * (u32) height;
-    u8 *out;
     s32 inPos;
-    s16 outPos;
+    s16 outPos = 0;
     u8 bitMask;
-
-    outPos = 0;
-    out = (u8 *) alloc_display_list(size);
-
-    if (out == NULL) {
-        return NULL;
-    }
 
     for (inPos = 0; inPos < (width * height) / 4; inPos++) {
         bitMask = 0x80;
@@ -280,8 +354,19 @@ u8 *alloc_ia4_tex_from_i1(u8 *in, s16 width, s16 height) {
             outPos++;
         }
     }
+}
 
-    return out;
+static u8 *convert_ia4_char(u8 c, u8 *tex, s16 w, s16 h) {
+#ifdef EXTERNAL_DATA
+    return tex; // the data's just a name
+#else
+    if (!tex) return NULL;
+    if (!charCache[c].used) {
+        charCache[c].used = 1;
+        alloc_ia4_tex_from_i1(charCache[c].data, tex, w, h);
+    }
+    return charCache[c].data;
+#endif
 }
 
 void render_generic_char_at_pos(s16 xPos, s16 yPos, u8 c) {
@@ -291,7 +376,7 @@ void render_generic_char_at_pos(s16 xPos, s16 yPos, u8 c) {
 
     fontLUT = segmented_to_virtual(main_font_lut);
     packedTexture = segmented_to_virtual(fontLUT[c]);
-    unpackedTexture = alloc_ia4_tex_from_i1(packedTexture, 8, 8);
+    unpackedTexture = convert_ia4_char(c, packedTexture, 8, 8);
 
     gDPPipeSync(gDisplayListHead++);
     gDPSetTextureImage(gDisplayListHead++, G_IM_FMT_IA, G_IM_SIZ_16b, 1, VIRTUAL_TO_PHYSICAL(unpackedTexture));
@@ -352,6 +437,122 @@ void render_multi_text_string(s16 *xPos, s16 *yPos, s8 multiTextID)
     }
 }
 #endif
+
+u8 str_ascii_char_to_dialog(char c) {
+    switch (c) {
+        case '/': return 0xD0;
+        case '>': return 0x53;
+        case '<': return 0x52;
+        case '|': return 0x51;
+        case '^': return 0x50;
+        case '\n': return 0xFE;
+        case '$': return 0xF9;
+        case '~': return 0xF7;
+        case '?': return 0xF4;
+        case '%': return 0xF3;
+        case '!': return 0xF2;
+        case ':': return 0xE6;
+        case '&': return 0xE5;
+        case '+': return 0xE4;
+        case ')': return 0xE3;
+        case '(': return 0xE1;
+        case '-': return 0x9F;
+        case ' ': return 0x9E;
+        case ',': return 0x6F;
+        case '.': return 0x3F;
+        case '\'': return 0x3E;
+        case '\0': return DIALOG_CHAR_TERMINATOR;
+        default:   return ((u8)c < 0xF0) ? ASCII_TO_DIALOG(c) : c;
+    }
+}
+
+void str_ascii_to_dialog(const char* string, u8* dialog, u16 length) {
+    char* c = (char*) string;
+    u8* d = dialog;
+    u16 converted = 0;
+
+    while (*c != '\0' && converted < (length - 1)) {
+        if (!strncmp(c, "you", 3) && (c[3] < 'a' || c[3] > 'z')) {
+            *d = 0xD2;
+            c += 2;
+        } else if (!strncmp(c, "the", 3) && (c[3] < 'a' || c[3] > 'z')) {
+            *d = 0xD1;
+            c += 2;
+        } else if (!strncmp(c, "[R]", 3)) {
+            *d = 0x58;
+            c += 2;
+        } else if (!strncmp(c, "[Z]", 3)) {
+            *d = 0x57;
+            c += 2;
+        } else if (!strncmp(c, "[C]", 3)) {
+            *d = 0x56;
+            c += 2;
+        } else if (!strncmp(c, "[B]", 3)) {
+            *d = 0x55;
+            c += 2;
+        } else if (!strncmp(c, "[A]", 3)) {
+            *d = 0x54;
+            c += 2;
+        } else if (!strncmp(c, "[Z]", 3)) {
+            *d = 0x57;
+            c += 2;
+        } else if (!strncmp(c, ")(", 2)) {
+            *d = 0xE2;
+            c += 1;
+        } else {
+            *d = str_ascii_char_to_dialog(*c);
+        }
+        d++;
+        c++;
+        converted++;
+    }
+    *d = DIALOG_CHAR_TERMINATOR;
+}
+
+f32 get_generic_dialog_width(u8* dialog) {
+    f32 largestWidth = 0;
+    f32 width = 0;
+    u8* d = dialog;
+    while (*d != DIALOG_CHAR_TERMINATOR) {
+        if (*d == DIALOG_CHAR_NEWLINE) {
+            width = 0;
+            d++;
+            continue;
+        }
+        width += (f32)(gDialogCharWidths[*d]);
+        largestWidth = MAX(width, largestWidth);
+        d++;
+    }
+    return largestWidth;
+}
+
+f32 get_generic_ascii_string_width(const char* ascii) {
+    u8 dialog[256] = { DIALOG_CHAR_TERMINATOR };
+    str_ascii_to_dialog(ascii, dialog, strlen(ascii));
+    return get_generic_dialog_width(dialog);
+}
+
+f32 get_generic_dialog_height(u8* dialog) {
+    s32 lines = 0;
+    u8* d = dialog;
+    while (*d != DIALOG_CHAR_TERMINATOR) {
+        if (*d == DIALOG_CHAR_NEWLINE) { lines++; }
+        d++;
+    }
+    return lines * 14;
+}
+
+f32 get_generic_ascii_string_height(const char* ascii) {
+    u8 dialog[256] = { DIALOG_CHAR_TERMINATOR };
+    str_ascii_to_dialog(ascii, dialog, strlen(ascii));
+    return get_generic_dialog_height(dialog);
+}
+
+void print_generic_ascii_string(s16 x, s16 y, const char* ascii) {
+    u8 dialog[256] = { DIALOG_CHAR_TERMINATOR };
+    str_ascii_to_dialog(ascii, dialog, strlen(ascii));
+    print_generic_string(x, y, dialog);
+}
 
 #if defined(VERSION_JP) || defined(VERSION_SH)
 #define MAX_STRING_WIDTH 18
@@ -538,7 +739,7 @@ void print_hud_lut_string(s8 hudLUT, s16 x, s16 y, const u8 *str) {
     if (hudLUT == HUD_LUT_JPMENU) {
         xStride = 16;
     } else { // HUD_LUT_GLOBAL
-#if defined(VERSION_JP)
+#ifdef VERSION_JP
         xStride = 14;
 #else
         xStride = 12; //? Shindou uses this.
@@ -546,8 +747,9 @@ void print_hud_lut_string(s8 hudLUT, s16 x, s16 y, const u8 *str) {
     }
 
     while (str[strPos] != GLOBAR_CHAR_TERMINATOR) {
-#ifdef VERSION_EU
+#ifndef VERSION_JP
         switch (str[strPos]) {
+#ifdef VERSION_EU
             case GLOBAL_CHAR_SPACE:
                 curX += xStride / 2;
                 break;
@@ -563,38 +765,32 @@ void print_hud_lut_string(s8 hudLUT, s16 x, s16 y, const u8 *str) {
                 print_hud_char_umlaut(curX, curY, ASCII_TO_DIALOG('U'));
                 curX += xStride;
                 break;
+#else
+            case GLOBAL_CHAR_SPACE:
+                curX += 8;
+                break;
+#endif
             default:
 #endif
-#if defined(VERSION_US) || defined(VERSION_SH)
-        if (str[strPos] == GLOBAL_CHAR_SPACE) {
-            if (0) //! dead code
-            {
-            }
-            curX += 8;
-            ; //! useless statement
-        } else {
-#endif
-            gDPPipeSync(gDisplayListHead++);
+                gDPPipeSync(gDisplayListHead++);
 
-            if (hudLUT == HUD_LUT_JPMENU)
-                gDPSetTextureImage(gDisplayListHead++, G_IM_FMT_RGBA, G_IM_SIZ_16b, 1, hudLUT1[str[strPos]]);
+                if (hudLUT == HUD_LUT_JPMENU) {
+                    gDPSetTextureImage(gDisplayListHead++, G_IM_FMT_RGBA, G_IM_SIZ_16b, 1, hudLUT1[str[strPos]]);
+                }
 
-            if (hudLUT == HUD_LUT_GLOBAL)
-                gDPSetTextureImage(gDisplayListHead++, G_IM_FMT_RGBA, G_IM_SIZ_16b, 1, hudLUT2[str[strPos]]);
+                if (hudLUT == HUD_LUT_GLOBAL) {
+                    gDPSetTextureImage(gDisplayListHead++, G_IM_FMT_RGBA, G_IM_SIZ_16b, 1, hudLUT2[str[strPos]]);
+                }
 
-            gSPDisplayList(gDisplayListHead++, dl_rgba16_load_tex_block);
-            gSPTextureRectangle(gDisplayListHead++, curX << 2, curY << 2, (curX + 16) << 2,
-                                (curY + 16) << 2, G_TX_RENDERTILE, 0, 0, 1 << 10, 1 << 10);
+                gSPDisplayList(gDisplayListHead++, dl_rgba16_load_tex_block);
+                gSPTextureRectangle(gDisplayListHead++, curX << 2, curY << 2, (curX + 16) << 2,
+                                    (curY + 16) << 2, G_TX_RENDERTILE, 0, 0, 1 << 10, 1 << 10);
 
-            curX += xStride;
-#ifdef VERSION_EU
-            break;
+                curX += xStride;
+#ifndef VERSION_JP
         }
 #endif
-#if defined(VERSION_US) || defined(VERSION_SH)
-        }
-#endif
-    strPos++;
+        strPos++;
     }
 }
 
@@ -617,8 +813,8 @@ void print_menu_char_umlaut(s16 x, s16 y, u8 chr) {
 void print_menu_generic_string(s16 x, s16 y, const u8 *str) {
     UNUSED s8 mark = DIALOG_MARK_NONE; // unused in EU
     s32 strPos = 0;
-    s32 curX = x;
-    s32 curY = y;
+    u32 curX = x;
+    u32 curY = y;
     void **fontLUT = segmented_to_virtual(menu_font_lut);
 
     while (str[strPos] != DIALOG_CHAR_TERMINATOR) {
@@ -660,7 +856,7 @@ void print_menu_generic_string(s16 x, s16 y, const u8 *str) {
                     gDPLoadSync(gDisplayListHead++);
                     gDPLoadBlock(gDisplayListHead++, G_TX_LOADTILE, 0, 0, 8 * 8 - 1, CALC_DXT(8, G_IM_SIZ_8b_BYTES));
                     gSPTextureRectangle(gDisplayListHead++, (curX + 6) << 2, (curY - 7) << 2,
-                                        (curX + 14) << 2, (curY + 1) << 2, G_TX_RENDERTILE, 0, 0, 1 << 10, 1 << 10);
+                                        (curX + 6 + 8) << 2, (curY - 7 + 8) << 2, G_TX_RENDERTILE, 0, 0, 1 << 10, 1 << 10);
 
                     mark = DIALOG_MARK_NONE;
                 }
@@ -711,19 +907,19 @@ void handle_menu_scrolling(s8 scrollDirection, s8 *currentIndex, s8 minIndex, s8
     u8 index = 0;
 
     if (scrollDirection == MENU_SCROLL_VERTICAL) {
-        if (gPlayer3Controller->rawStickY > 60) {
+        if (gPlayer1Controller->rawStickY > 60) {
             index++;
         }
 
-        if (gPlayer3Controller->rawStickY < -60) {
+        if (gPlayer1Controller->rawStickY < -60) {
             index += 2;
         }
     } else if (scrollDirection == MENU_SCROLL_HORIZONTAL) {
-        if (gPlayer3Controller->rawStickX > 60) {
+        if (gPlayer1Controller->rawStickX > 60) {
             index += 2;
         }
 
-        if (gPlayer3Controller->rawStickX < -60) {
+        if (gPlayer1Controller->rawStickX < -60) {
             index++;
         }
     }
@@ -733,7 +929,7 @@ void handle_menu_scrolling(s8 scrollDirection, s8 *currentIndex, s8 minIndex, s8
             //! Probably originally a >=, but later replaced with an == and an else statement.
             currentIndex[0] = maxIndex;
         } else {
-            play_sound(SOUND_MENU_CHANGE_SELECT, gDefaultSoundArgs);
+            play_sound(SOUND_MENU_CHANGE_SELECT, gGlobalSoundSource);
             currentIndex[0]++;
         }
     }
@@ -742,7 +938,7 @@ void handle_menu_scrolling(s8 scrollDirection, s8 *currentIndex, s8 minIndex, s8
         if (currentIndex[0] == minIndex) {
             // Same applies to here as above
         } else {
-            play_sound(SOUND_MENU_CHANGE_SELECT, gDefaultSoundArgs);
+            play_sound(SOUND_MENU_CHANGE_SELECT, gGlobalSoundSource);
             currentIndex[0]--;
         }
     }
@@ -913,7 +1109,7 @@ void create_dialog_box_with_response(s16 dialog) {
 }
 
 void reset_dialog_render_state(void) {
-    level_set_transition(0, 0);
+    level_set_transition(0, NULL);
 
     if (gDialogBoxType == DIALOG_TYPE_ZOOM) {
         trigger_cutscene_dialog(2);
@@ -932,7 +1128,7 @@ void reset_dialog_render_state(void) {
 #if defined(VERSION_JP) || defined(VERSION_SH)
 #define X_VAL1 -5.0f
 #define Y_VAL1 2.0
-#define Y_VAL2 4.0f
+#define Y_VAL2 4
 #else
 #define X_VAL1 -7.0f
 #define Y_VAL1 5.0
@@ -947,17 +1143,34 @@ void render_dialog_box_type(struct DialogEntry *dialog, s8 linesPerBox) {
     switch (gDialogBoxType) {
         case DIALOG_TYPE_ROTATE: // Renders a dialog black box with zoom and rotation
             if (gDialogBoxState == DIALOG_STATE_OPENING || gDialogBoxState == DIALOG_STATE_CLOSING) {
-                create_dl_scale_matrix(MENU_MTX_NOPUSH, 1.0 / gDialogBoxScale, 1.0 / gDialogBoxScale, 1.0f);
+                sDialogRotationPos = gDisplayListHead;
+                if (gDialogBoxState == DIALOG_STATE_OPENING) {
+                    sDialogScale = gDialogBoxScale - 1.5f;
+                    sDialogRotation = gDialogBoxOpenTimer - 7.5f;
+                } else {
+                    sDialogScale = gDialogBoxScale + 2.0f;
+                    sDialogRotation = gDialogBoxOpenTimer + 10.0f;
+                }
+                sDialogScalePrev = gDialogBoxScale;
+                sDialogRotationPrev = gDialogBoxOpenTimer;
+                create_dl_scale_matrix(MENU_MTX_NOPUSH, 1.0 / sDialogScalePrev, 1.0 / sDialogScalePrev, 1.0f);
                 // convert the speed into angle
-                create_dl_rotation_matrix(MENU_MTX_NOPUSH, gDialogBoxOpenTimer * 4.0f, 0, 0, 1.0f);
+                create_dl_rotation_matrix(MENU_MTX_NOPUSH, sDialogRotationPrev * 4.0f, 0, 0, 1.0f);
             }
             gDPSetEnvColor(gDisplayListHead++, 0, 0, 0, 150);
             break;
         case DIALOG_TYPE_ZOOM: // Renders a dialog white box with zoom
             if (gDialogBoxState == DIALOG_STATE_OPENING || gDialogBoxState == DIALOG_STATE_CLOSING) {
-                create_dl_translation_matrix(MENU_MTX_NOPUSH, 65.0 - (65.0 / gDialogBoxScale),
-                                              (40.0 / gDialogBoxScale) - 40, 0);
-                create_dl_scale_matrix(MENU_MTX_NOPUSH, 1.0 / gDialogBoxScale, 1.0 / gDialogBoxScale, 1.0f);
+                sDialogZoomPos = gDisplayListHead;
+                if (gDialogBoxState == DIALOG_STATE_OPENING) {
+                    sDialogScale = gDialogBoxScale - 2;
+                } else {
+                    sDialogScale = gDialogBoxScale + 2;
+                }
+                sDialogScalePrev = gDialogBoxScale;
+                create_dl_translation_matrix(MENU_MTX_NOPUSH, 65.0 - (65.0 / sDialogScalePrev),
+                                              (40.0 / sDialogScalePrev) - 40, 0);
+                create_dl_scale_matrix(MENU_MTX_NOPUSH, 1.0 / sDialogScalePrev, 1.0 / sDialogScalePrev, 1.0f);
             }
             gDPSetEnvColor(gDisplayListHead++, 255, 255, 255, 150);
             break;
@@ -1016,7 +1229,7 @@ void render_generic_dialog_char_at_pos(struct DialogEntry *dialog, s16 x, s16 y,
 
     fontLUT = segmented_to_virtual(main_font_lut);
     packedTexture = segmented_to_virtual(fontLUT[c]);
-    unpackedTexture = alloc_ia4_tex_from_i1(packedTexture, 8, 8);
+    unpackedTexture = convert_ia4_char(c, packedTexture, 8, 8);
 
     gDPSetTextureImage(gDisplayListHead++, G_IM_FMT_IA, G_IM_SIZ_16b, 1, VIRTUAL_TO_PHYSICAL(unpackedTexture));
     gSPDisplayList(gDisplayListHead++, dl_ia_text_tex_settings);
@@ -1189,7 +1402,7 @@ u32 ensure_nonnegative(s16 value) {
     return value;
 }
 
-#if defined(VERSION_JP) || defined(VERSION_SH)
+#if defined(VERSION_JP)
 void handle_dialog_text_and_pages(s8 colorMode, struct DialogEntry *dialog)
 #else
 void handle_dialog_text_and_pages(s8 colorMode, struct DialogEntry *dialog, s8 lowerBound)
@@ -1237,7 +1450,10 @@ void handle_dialog_text_and_pages(s8 colorMode, struct DialogEntry *dialog, s8 l
 #ifdef VERSION_EU
         gDialogY -= gDialogScrollOffsetY;
 #else
-        create_dl_translation_matrix(MENU_MTX_NOPUSH, 0, (f32) gDialogScrollOffsetY, 0);
+        sDialogOffset = gDialogScrollOffsetY + dialog->linesPerBox * 2;
+        sDialogOffsetPrev = gDialogScrollOffsetY;
+        sDialogOffsetPos = gDisplayListHead;
+        create_dl_translation_matrix(MENU_MTX_NOPUSH, 0, (f32) sDialogOffsetPrev, 0);
 #endif
     }
 
@@ -1263,6 +1479,9 @@ void handle_dialog_text_and_pages(s8 colorMode, struct DialogEntry *dialog, s8 l
                 gDialogX = 0;
 #else
                 handle_dialog_scroll_page_state(lineNum, totalLines, &pageState, &xMatrix, &linePos);
+#ifdef VERSION_SH
+                mark = 0;
+#endif
 #endif
                 break;
 #ifdef VERSION_EU
@@ -1378,20 +1597,26 @@ void handle_dialog_text_and_pages(s8 colorMode, struct DialogEntry *dialog, s8 l
 #endif
             default: // any other character
 #if defined(VERSION_JP) || defined(VERSION_SH)
-                if (linePos != 0) {
-                    create_dl_translation_matrix(MENU_MTX_NOPUSH, xMatrix * 10, 0, 0);
-                }
+#ifdef VERSION_SH
+                if (lineNum >= lowerBound && lineNum <= lowerBound + linesPerBox) {
+#endif
+                    if (linePos != 0) {
+                        create_dl_translation_matrix(MENU_MTX_NOPUSH, xMatrix * 10, 0, 0);
+                    }
 
-                render_generic_char(strChar);
-                xMatrix = 1;
-                linePos++;
+                    render_generic_char(strChar);
+                    xMatrix = 1;
+                    linePos++;
 
-                if (mark != 0) {
-                    create_dl_translation_matrix(MENU_MTX_PUSH, 5.0f, 7.0f, 0);
-                    render_generic_char(mark + 0xEF);
-                    gSPPopMatrix(gDisplayListHead++, G_MTX_MODELVIEW);
-                    mark = 0;
+                    if (mark != 0) {
+                        create_dl_translation_matrix(MENU_MTX_PUSH, 5.0f, 7.0f, 0);
+                        render_generic_char(mark + 0xEF);
+                        gSPPopMatrix(gDisplayListHead++, G_MTX_MODELVIEW);
+                        mark = 0;
+                    }
+#ifdef VERSION_SH
                 }
+#endif
 #elif defined(VERSION_US)
                 if (lineNum >= lowerBound && lineNum <= lowerBound + linesPerBox) {
                     if (linePos || xMatrix != 1) {
@@ -1412,7 +1637,7 @@ void handle_dialog_text_and_pages(s8 colorMode, struct DialogEntry *dialog, s8 l
 #endif
         }
 
-#if defined(VERSION_JP) || defined(VERSION_SH)
+#if defined(VERSION_JP)
         if (linePos == 12) {
             if (str[strIdx + 1] == DIALOG_CHAR_PERIOD) {
                 adjust_pos_and_print_period_char(&xMatrix, &linePos);
@@ -1540,7 +1765,7 @@ void handle_special_dialog_text(s16 dialogID) { // dialog ID tables, in order
 
     for (i = 0; i < (s16) ARRAY_COUNT(dialogBossStart); i++) {
         if (dialogBossStart[i] == dialogID) {
-            sequence_player_unlower(SEQ_PLAYER_LEVEL, 60);
+            seq_player_unlower_volume(SEQ_PLAYER_LEVEL, 60);
             play_music(SEQ_PLAYER_LEVEL, SEQUENCE_ARGS(4, SEQ_EVENT_BOSS), 0);
             return;
         }
@@ -1555,14 +1780,14 @@ void handle_special_dialog_text(s16 dialogID) { // dialog ID tables, in order
 
     for (i = 0; i < (s16) ARRAY_COUNT(dialogStarSound); i++) {
         if (dialogStarSound[i] == dialogID && gDialogLineNum == 1) {
-            play_sound(SOUND_MENU_STAR_SOUND, gDefaultSoundArgs);
+            play_sound(SOUND_MENU_STAR_SOUND, gGlobalSoundSource);
             return;
         }
     }
 
     for (i = 0; i < (s16) ARRAY_COUNT(dialogBossStop); i++) {
         if (dialogBossStop[i] == dialogID) {
-            sequence_player_fade_out(0, 1);
+            seq_player_fade_out(SEQ_PLAYER_LEVEL, 1);
             return;
         }
     }
@@ -1670,12 +1895,12 @@ s8 gDialogCourseActNum = 1;
 
 void render_dialog_entries(void) {
 #ifdef VERSION_EU
-    s8 lowerBound;
+    s8 lowerBound = 0;
 #endif
     void **dialogTable;
     struct DialogEntry *dialog;
-#ifdef VERSION_US
-    s8 lowerBound;
+#if defined(VERSION_US) || defined(VERSION_SH)
+    s8 lowerBound = 0;
 #endif
 #ifdef VERSION_EU
     gInGameLanguage = eu_get_language();
@@ -1710,7 +1935,7 @@ void render_dialog_entries(void) {
         case DIALOG_STATE_OPENING:
             if (gDialogBoxOpenTimer == DEFAULT_DIALOG_BOX_ANGLE) {
                 play_dialog_sound(gDialogID);
-                play_sound(SOUND_MENU_MESSAGE_APPEAR, gDefaultSoundArgs);
+                play_sound(SOUND_MENU_MESSAGE_APPEAR, gGlobalSoundSource);
             }
 
             if (gDialogBoxType == DIALOG_TYPE_ROTATE) {
@@ -1725,24 +1950,24 @@ void render_dialog_entries(void) {
                 gDialogBoxState = DIALOG_STATE_VERTICAL;
                 gDialogLineNum = 1;
             }
-#if !defined(VERSION_JP) && !defined(VERSION_SH)
+#if !defined(VERSION_JP)
             lowerBound = 1;
 #endif
             break;
         case DIALOG_STATE_VERTICAL:
             gDialogBoxOpenTimer = 0.0f;
 
-            if ((gPlayer3Controller->buttonPressed & A_BUTTON)
-                || (gPlayer3Controller->buttonPressed & B_BUTTON)) {
+            if ((gPlayer1Controller->buttonPressed & A_BUTTON)
+                || (gPlayer1Controller->buttonPressed & B_BUTTON)) {
                 if (gLastDialogPageStrPos == -1) {
                     handle_special_dialog_text(gDialogID);
                     gDialogBoxState = DIALOG_STATE_CLOSING;
                 } else {
                     gDialogBoxState = DIALOG_STATE_HORIZONTAL;
-                    play_sound(SOUND_MENU_MESSAGE_NEXT_PAGE, gDefaultSoundArgs);
+                    play_sound(SOUND_MENU_MESSAGE_NEXT_PAGE, gGlobalSoundSource);
                 }
             }
-#if !defined(VERSION_JP) && !defined(VERSION_SH)
+#if !defined(VERSION_JP)
             lowerBound = 1;
 #endif
             break;
@@ -1754,14 +1979,14 @@ void render_dialog_entries(void) {
                 gDialogBoxState = DIALOG_STATE_VERTICAL;
                 gDialogScrollOffsetY = 0;
             }
-#if !defined(VERSION_JP) && !defined(VERSION_SH)
-            lowerBound = (gDialogScrollOffsetY / 16) + 1;
+#if !defined(VERSION_JP)
+            lowerBound = (gDialogScrollOffsetY / DIAG_VAL1) + 1;
 #endif
             break;
         case DIALOG_STATE_CLOSING:
             if (gDialogBoxOpenTimer == 20.0f) {
-                level_set_transition(0, 0);
-                play_sound(SOUND_MENU_MESSAGE_DISAPPEAR, gDefaultSoundArgs);
+                level_set_transition(0, NULL);
+                play_sound(SOUND_MENU_MESSAGE_DISAPPEAR, gGlobalSoundSource);
 
                 if (gDialogBoxType == DIALOG_TYPE_ZOOM) {
                     trigger_cutscene_dialog(2);
@@ -1781,7 +2006,7 @@ void render_dialog_entries(void) {
                 gLastDialogPageStrPos = 0;
                 gDialogResponse = 0;
             }
-#if !defined(VERSION_JP) && !defined(VERSION_SH)
+#if !defined(VERSION_JP)
             lowerBound = 1;
 #endif
             break;
@@ -1789,37 +2014,18 @@ void render_dialog_entries(void) {
 
     render_dialog_box_type(dialog, dialog->linesPerBox);
 
-#ifdef VERSIONE_EU
-# ifdef WIDESCREEN
-    gDPSetScissor(gDisplayListHead++, G_SC_NON_INTERLACE,
-                  0,
-                  ensure_nonnegative(DIAG_VAL2 - dialog->width),
-                  SCREEN_WIDTH,
-                  ensure_nonnegative((240 - dialog->width) + ((dialog->linesPerBox * 80) / DIAG_VAL4) / gDialogBoxScale));
-# else
-    gDPSetScissor(gDisplayListHead++, G_SC_NON_INTERLACE,
-                  ensure_nonnegative(dialog->leftOffset),
-                  ensure_nonnegative(DIAG_VAL2 - dialog->width),
-                  ensure_nonnegative(dialog->leftOffset + DIAG_VAL3 / gDialogBoxScale),
-                  ensure_nonnegative((240 - dialog->width) + ((dialog->linesPerBox * 80) / DIAG_VAL4) / gDialogBoxScale));
-# endif
+#ifdef VERSION_EU
+    u32 scissorHeight = ensure_nonnegative((240 - dialog->width) + ((dialog->linesPerBox * 80) / DIAG_VAL4) / gDialogBoxScale);
 #else
-# ifdef WIDESCREEN
-    gDPSetScissor(gDisplayListHead++, G_SC_NON_INTERLACE,
-                  0,
-                  ensure_nonnegative(DIAG_VAL2 - dialog->width),
-                  SCREEN_WIDTH,
-                  ensure_nonnegative(240 + ((dialog->linesPerBox * 80) / DIAG_VAL4) - dialog->width));
-# else
-    gDPSetScissor(gDisplayListHead++, G_SC_NON_INTERLACE,
-                  ensure_nonnegative(dialog->leftOffset),
-                  ensure_nonnegative(DIAG_VAL3 + dialog->leftOffset),
-                  ensure_nonnegative(dialog->leftOffset + DIAG_VAL3 / gDialogBoxScale),
-                  ensure_nonnegative(240 + ((dialog->linesPerBox * 80) / DIAG_VAL4) - dialog->width));
-# endif
+    u32 scissorHeight = ensure_nonnegative(240 + ((dialog->linesPerBox * 80) / DIAG_VAL4) - dialog->width);
 #endif
 
-#if defined(VERSION_JP) || defined(VERSION_SH)
+    gDPSetScissor(gDisplayListHead++, G_SC_NON_INTERLACE,
+                  0,
+                  ensure_nonnegative(DIAG_VAL2 - dialog->width),
+                  SCREEN_WIDTH,
+                  scissorHeight);
+#if defined(VERSION_JP)
     handle_dialog_text_and_pages(0, dialog);
 #else
     handle_dialog_text_and_pages(0, dialog, lowerBound);
@@ -1844,7 +2050,7 @@ void render_dialog_entries(void) {
 
 // Calls a gMenuMode value defined by render_menus_and_dialogs cases
 void set_menu_mode(s16 mode) {
-    if (gMenuMode == -1) {
+    if (gMenuMode == -1 || mode == -1) {
         gMenuMode = mode;
     }
 }
@@ -1952,13 +2158,8 @@ void do_cutscene_handler(void) {
             break;
     }
 #else
-#if defined(VERSION_SH)
-    // get the x coordinate of where the cutscene string starts.
-    x = get_str_x_pos_from_center_scale(gCutsceneMsgXOffset, gEndCutsceneStringsEn[gCutsceneMsgIndex], 10.0f);
-#else
     // get the x coordinate of where the cutscene string starts.
     x = get_str_x_pos_from_center(gCutsceneMsgXOffset, gEndCutsceneStringsEn[gCutsceneMsgIndex], 10.0f);
-#endif
     print_generic_string(x, 240 - gCutsceneMsgYOffset, gEndCutsceneStringsEn[gCutsceneMsgIndex]);
 #endif
 
@@ -1992,7 +2193,7 @@ void do_cutscene_handler(void) {
     gCutsceneMsgTimer++;
 }
 
-#if defined(VERSION_JP) || defined(VERSION_SH)
+#ifdef VERSION_JP
 #define PEACH_MESSAGE_TIMER 170
 #else
 #define PEACH_MESSAGE_TIMER 250
@@ -2040,7 +2241,7 @@ void print_peach_letter_message(void) {
     gDPSetEnvColor(gDisplayListHead++, 20, 20, 20, gCutsceneMsgFade);
 
     print_generic_string(STR_X, STR_Y, str);
-#if defined(VERSION_JP) || defined(VERSION_SH)
+#if defined(VERSION_JP)
     gSPDisplayList(gDisplayListHead++, dl_ia_text_end);
 #endif
     gDPSetEnvColor(gDisplayListHead++, 255, 255, 255, 255);
@@ -2109,7 +2310,6 @@ void render_hud_cannon_reticle(void) {
 }
 
 void reset_red_coins_collected(void) {
-    gRedCoinsCollected = 0;
 }
 
 void change_dialog_camera_angle(void) {
@@ -2121,16 +2321,13 @@ void change_dialog_camera_angle(void) {
 }
 
 void shade_screen(void) {
-    create_dl_translation_matrix(MENU_MTX_PUSH, GFX_DIMENSIONS_FROM_LEFT_EDGE(0), SCREEN_HEIGHT, 0);
+    create_dl_translation_matrix(MENU_MTX_PUSH, GFX_DIMENSIONS_FROM_LEFT_EDGE(0), 240.0f, 0);
 
     // This is a bit weird. It reuses the dialog text box (width 130, height -80),
     // so scale to at least fit the screen.
-#ifndef WIDESCREEN
-    create_dl_scale_matrix(MENU_MTX_NOPUSH, 2.6f, 3.4f, 1.0f);
-#else
+
     create_dl_scale_matrix(MENU_MTX_NOPUSH,
                            GFX_DIMENSIONS_ASPECT_RATIO * SCREEN_HEIGHT / 130.0f, 3.0f, 1.0f);
-#endif
 
     gDPSetEnvColor(gDisplayListHead++, 0, 0, 0, 110);
     gSPDisplayList(gDisplayListHead++, dl_draw_text_bg_box);
@@ -2163,11 +2360,28 @@ void print_animated_red_coin(s16 x, s16 y) {
     gSPPopMatrix(gDisplayListHead++, G_MTX_MODELVIEW);
 }
 
-void render_pause_red_coins(void) {
-    s8 x;
+static inline void red_coins_print_glyph(s16 *x, u8 glyph, u8 width) {
+    u8 text[] = { glyph, GLYPH_SPACE };
+    print_hud_lut_string(HUD_LUT_GLOBAL, *x, SCREEN_HEIGHT - 35, text);
+    *x += width;
+}
 
-    for (x = 0; x < gRedCoinsCollected; x++) {
-        print_animated_red_coin(GFX_DIMENSIONS_FROM_RIGHT_EDGE(30) - x * 20, 16);
+void render_pause_red_coins(void) {
+    if (gCurrentArea->numRedCoins > 0) {
+        u8 collected = gCurrentArea->numRedCoins - count_objects_with_behavior(bhvRedCoin);
+        s16 x = GFX_DIMENSIONS_RECT_FROM_LEFT_EDGE(38);
+        print_animated_red_coin(x - 8, 20);
+        gSPDisplayList(gDisplayListHead++, dl_rgba16_text_begin);
+        gDPSetEnvColor(gDisplayListHead++, 255, 255, 255, gDialogTextAlpha);
+        red_coins_print_glyph(&x, GLYPH_MULTIPLY, 16);
+        if (collected >= 100) red_coins_print_glyph(&x, (collected / 100) % 10, 12);
+        if (collected >= 10) red_coins_print_glyph(&x, (collected / 10) % 10, 12);
+        red_coins_print_glyph(&x, collected % 10, 15);
+        red_coins_print_glyph(&x, GLYPH_MULTIPLY - 1, 15);
+        if (gCurrentArea->numRedCoins >= 100) red_coins_print_glyph(&x, (gCurrentArea->numRedCoins / 100) % 10, 12);
+        if (gCurrentArea->numRedCoins >= 10) red_coins_print_glyph(&x, (gCurrentArea->numRedCoins / 10) % 10, 12);
+        red_coins_print_glyph(&x, gCurrentArea->numRedCoins % 10, 15);
+        gSPDisplayList(gDisplayListHead++, dl_rgba16_text_end);
     }
 }
 
@@ -2197,6 +2411,9 @@ u8 gTextCourseArr[][7] = {
 #endif
 
 void render_pause_my_score_coins(void) {
+    // sanity check
+    if (!COURSE_IS_VALID_COURSE(gCurrCourseNum)) { return; }
+
 #ifdef VERSION_EU
     u8 textMyScore[][10] = {
         { TEXT_MY_SCORE },
@@ -2215,7 +2432,7 @@ void render_pause_my_score_coins(void) {
     void **courseNameTbl;
     u8 *courseName;
     void **actNameTbl;
-    u8 *actName;
+    u8 *actName = NULL;
     u8 courseIndex;
     u8 starFlags;
 
@@ -2276,21 +2493,25 @@ void render_pause_my_score_coins(void) {
         print_generic_string(CRS_NUM_X1, 157, strCourseNum);
 #endif
 
-        actName = segmented_to_virtual(actNameTbl[(gCurrCourseNum - 1) * 6 + gDialogCourseActNum - 1]);
+        if (gDialogCourseActNum >= 1 && gCurrActNum <= 6) {
+            actName = segmented_to_virtual(actNameTbl[(gCurrCourseNum - 1) * 6 + gDialogCourseActNum - 1]);
+        }
 
         if (starFlags & (1 << (gDialogCourseActNum - 1))) {
             print_generic_string(TXT_STAR_X, 140, textStar);
         } else {
             print_generic_string(TXT_STAR_X, 140, textUnfilledStar);
         }
-        print_generic_string(ACT_NAME_X, 140, actName);
+        if (actName != NULL) {
+            print_generic_string(ACT_NAME_X, 140, actName);
+        }
 #ifndef VERSION_JP
         print_generic_string(LVL_NAME_X, 157, &courseName[3]);
 #endif
     }
 #ifndef VERSION_JP
     else {
-#ifdef VERSION_US
+#if defined(VERSION_US) || defined(VERSION_SH)
         print_generic_string(94, 157, &courseName[3]);
 #elif defined(VERSION_EU)
         print_generic_string(get_str_x_pos_from_center(159, &courseName[3], 10.0f), 157, &courseName[3]);
@@ -2368,6 +2589,9 @@ void render_pause_camera_options(s16 x, s16 y, s8 *index, s16 xIndex) {
 #endif
 
 void render_pause_course_options(s16 x, s16 y, s8 *index, s16 yIndex) {
+    u8 TEXT_EXIT_TO_CASTLE[16] = { DIALOG_CHAR_TERMINATOR };
+    str_ascii_to_dialog("EXIT TO CASTLE", TEXT_EXIT_TO_CASTLE, 15);
+
 #ifdef VERSION_EU
     u8 textContinue[][10] = {
         { TEXT_CONTINUE },
@@ -2379,6 +2603,7 @@ void render_pause_course_options(s16 x, s16 y, s8 *index, s16 yIndex) {
         { TEXT_EXIT_COURSE_FR },
         { TEXT_EXIT_COURSE_DE }
     };
+
     u8 textCameraAngleR[][24] = {
         { TEXT_CAMERA_ANGLE_R },
         { TEXT_CAMERA_ANGLE_R_FR },
@@ -2393,16 +2618,17 @@ void render_pause_course_options(s16 x, s16 y, s8 *index, s16 yIndex) {
     u8 textCameraAngleR[] = { TEXT_CAMERA_ANGLE_R };
 #endif
 
-    handle_menu_scrolling(MENU_SCROLL_VERTICAL, index, 1, 3);
+    handle_menu_scrolling(MENU_SCROLL_VERTICAL, index, 1, 4);
 
     gSPDisplayList(gDisplayListHead++, dl_ia_text_begin);
     gDPSetEnvColor(gDisplayListHead++, 255, 255, 255, gDialogTextAlpha);
 
     print_generic_string(x + 10, y - 2, textContinue);
     print_generic_string(x + 10, y - 17, textExitCourse);
+    print_generic_string(x + 10, y - 32, TEXT_EXIT_TO_CASTLE);
 
-    if (index[0] != 3) {
-        print_generic_string(x + 10, y - 33, textCameraAngleR);
+    if (index[0] != 4) {
+        print_generic_string(x + 10, y - 47, textCameraAngleR);
         gSPDisplayList(gDisplayListHead++, dl_ia_text_end);
 
         create_dl_translation_matrix(MENU_MTX_PUSH, x - X_VAL8, (y - ((index[0] - 1) * yIndex)) - Y_VAL8, 0);
@@ -2410,10 +2636,8 @@ void render_pause_course_options(s16 x, s16 y, s8 *index, s16 yIndex) {
         gDPSetEnvColor(gDisplayListHead++, 255, 255, 255, gDialogTextAlpha);
         gSPDisplayList(gDisplayListHead++, dl_draw_triangle);
         gSPPopMatrix(gDisplayListHead++, G_MTX_MODELVIEW);
-    }
-
-    if (index[0] == 3) {
-        render_pause_camera_options(x - 42, y - 42, &gDialogCameraAngleIndex, 110);
+    } else {
+        render_pause_camera_options(x - 42, y - 57, &gDialogCameraAngleIndex, 110);
     }
 }
 
@@ -2610,16 +2834,15 @@ s16 render_pause_courses_and_castle(void) {
 #ifdef VERSION_EU
     gInGameLanguage = eu_get_language();
 #endif
-
     switch (gDialogBoxState) {
         case DIALOG_STATE_OPENING:
             gDialogLineNum = 1;
             gDialogTextAlpha = 0;
-            level_set_transition(-1, 0);
-#if defined(VERSION_JP) || defined(VERSION_SH)
-            play_sound(SOUND_MENU_PAUSE, gDefaultSoundArgs);
+            //level_set_transition(-1, NULL);
+#ifdef VERSION_JP
+            play_sound(SOUND_MENU_PAUSE, gGlobalSoundSource);
 #else
-            play_sound(SOUND_MENU_PAUSE_HIGHPRIO, gDefaultSoundArgs);
+            play_sound(SOUND_MENU_PAUSE_HIGHPRIO, gGlobalSoundSource);
 #endif
 
             if (gCurrCourseNum >= COURSE_MIN && gCurrCourseNum <= COURSE_MAX) {
@@ -2635,23 +2858,24 @@ s16 render_pause_courses_and_castle(void) {
             render_pause_my_score_coins();
             render_pause_red_coins();
 
-            if (gMarioStates[0].action & ACT_FLAG_PAUSE_EXIT) {
+            /* Always allow exiting from course */
+            if (TRUE || (gMarioStates[0].action & ACT_FLAG_PAUSE_EXIT)) {
                 render_pause_course_options(99, 93, &gDialogLineNum, 15);
             }
 
 #ifdef VERSION_EU
-            if (gPlayer3Controller->buttonPressed & (A_BUTTON | Z_TRIG | START_BUTTON))
+            if (gPlayer1Controller->buttonPressed & (A_BUTTON | Z_TRIG | START_BUTTON))
 #else
-            if (gPlayer3Controller->buttonPressed & A_BUTTON
-             || gPlayer3Controller->buttonPressed & START_BUTTON)
+            if (gPlayer1Controller->buttonPressed & A_BUTTON
+             || gPlayer1Controller->buttonPressed & START_BUTTON)
 #endif
             {
-                level_set_transition(0, 0);
-                play_sound(SOUND_MENU_PAUSE_2, gDefaultSoundArgs);
+                level_set_transition(0, NULL);
+                play_sound(SOUND_MENU_PAUSE_2, gGlobalSoundSource);
                 gDialogBoxState = DIALOG_STATE_OPENING;
                 gMenuMode = -1;
 
-                if (gDialogLineNum == 2) {
+                if (gDialogLineNum == 2 || gDialogLineNum == 3) {
                     num = gDialogLineNum;
                 } else {
                     num = 1;
@@ -2667,14 +2891,14 @@ s16 render_pause_courses_and_castle(void) {
             render_pause_castle_main_strings(104, 60);
 
 #ifdef VERSION_EU
-            if (gPlayer3Controller->buttonPressed & (A_BUTTON | Z_TRIG | START_BUTTON))
+            if (gPlayer1Controller->buttonPressed & (A_BUTTON | Z_TRIG | START_BUTTON))
 #else
-            if (gPlayer3Controller->buttonPressed & A_BUTTON
-             || gPlayer3Controller->buttonPressed & START_BUTTON)
+            if (gPlayer1Controller->buttonPressed & A_BUTTON
+             || gPlayer1Controller->buttonPressed & START_BUTTON)
 #endif
             {
-                level_set_transition(0, 0);
-                play_sound(SOUND_MENU_PAUSE_2, gDefaultSoundArgs);
+                level_set_transition(0, NULL);
+                play_sound(SOUND_MENU_PAUSE_2, gGlobalSoundSource);
                 gMenuMode = -1;
                 gDialogBoxState = DIALOG_STATE_OPENING;
 
@@ -2687,13 +2911,27 @@ s16 render_pause_courses_and_castle(void) {
         gDialogTextAlpha += 25;
     }
 
+    if (gDjuiPanelPauseCreated) { shade_screen(); }
+    if (gPlayer1Controller->buttonPressed & R_TRIG)
+        djui_panel_pause_create(NULL);
+
+#ifndef COOP
+    // call into DynOS's menu system
+    optmenu_draw();
+    optmenu_draw_prompt();
+#endif
+
     return 0;
 }
 
-#if defined(VERSION_JP) || defined(VERSION_SH)
+#if defined(VERSION_JP)
 #define TXT_HISCORE_X 112
 #define TXT_HISCORE_Y 48
 #define TXT_CONGRATS_X 60
+#elif defined(VERSION_SH)
+#define TXT_HISCORE_X 118
+#define TXT_HISCORE_Y 48
+#define TXT_CONGRATS_X 70
 #else
 #define TXT_HISCORE_X 109
 #define TXT_HISCORE_Y 36
@@ -2764,28 +3002,29 @@ void print_hud_course_complete_coins(s16 x, s16 y) {
         gCourseCompleteCoinsEqual = 1;
         gCourseCompleteCoins = gHudDisplay.coins;
 
-        if (gGotFileCoinHiScore != 0) {
+        if (gGotFileCoinHiScore) {
             print_hud_course_complete_string(HUD_PRINT_HISCORE);
         }
     } else {
         if ((gCourseDoneMenuTimer & 1) || gHudDisplay.coins > 70) {
             gCourseCompleteCoins++;
-            play_sound(SOUND_MENU_YOSHI_GAIN_LIVES, gDefaultSoundArgs);
+            play_sound(SOUND_MENU_YOSHI_GAIN_LIVES, gGlobalSoundSource);
 
             if (gCourseCompleteCoins == 50 || gCourseCompleteCoins == 100 || gCourseCompleteCoins == 150) {
-                play_sound(SOUND_GENERAL_COLLECT_1UP, gDefaultSoundArgs);
-                gMarioState[0].numLives++;
+                play_sound(SOUND_GENERAL_COLLECT_1UP, gGlobalSoundSource);
+                gMarioStates[0].numLives++;
             }
         }
 
-        if (gHudDisplay.coins == gCourseCompleteCoins && gGotFileCoinHiScore != 0) {
-            play_sound(SOUND_MENU_MARIO_CASTLE_WARP2, gDefaultSoundArgs);
+        if (gHudDisplay.coins == gCourseCompleteCoins && gGotFileCoinHiScore) {
+            play_sound(SOUND_MENU_MARIO_CASTLE_WARP2, gGlobalSoundSource);
         }
     }
 }
 
 void play_star_fanfare_and_flash_hud(s32 arg, u8 starNum) {
     if (gHudDisplay.coins == gCourseCompleteCoins && (gCurrCourseStarFlags & starNum) == 0 && gHudFlash == 0) {
+        gCurrCourseStarFlags |= starNum; // SM74 was spamming fanfare without this line
         play_star_fanfare();
         gHudFlash = arg;
     }
@@ -2811,7 +3050,7 @@ void play_star_fanfare_and_flash_hud(s32 arg, u8 starNum) {
 #endif
 
 void render_course_complete_lvl_info_and_hud_str(void) {
-#if defined(VERSION_JP) || defined(VERSION_SH)
+#if defined(VERSION_JP)
     u8 textSymStar[] = { GLYPH_STAR, GLYPH_SPACE };
     u8 textCourse[] = { TEXT_COURSE };
     u8 textCatch[] = { TEXT_CATCH };
@@ -2873,7 +3112,7 @@ void render_course_complete_lvl_info_and_hud_str(void) {
         print_generic_string(63, 167, textCourse);
         print_generic_string(CRS_NUM_X3, 167, strCourseNum);
         gSPDisplayList(gDisplayListHead++, dl_ia_text_end);
-    } else if (gLastCompletedCourseNum == COURSE_BITDW || gLastCompletedCourseNum == COURSE_BITFS) {
+    } else if ((gLastCompletedCourseNum == COURSE_BITDW || gLastCompletedCourseNum == COURSE_BITFS) && gLastCollectedStarOrKey == 1) {
         name = segmented_to_virtual(courseNameTbl[gLastCompletedCourseNum - 1]);
         gSPDisplayList(gDisplayListHead++, dl_ia_text_begin);
         gDPSetEnvColor(gDisplayListHead++, 0, 0, 0, gDialogTextAlpha);
@@ -2927,12 +3166,14 @@ void render_course_complete_lvl_info_and_hud_str(void) {
 #endif
 #if defined(VERSION_JP) || defined(VERSION_SH)
 #define TXT_SAVECONT_Y 2
-#define TXT_SAVEQUIT_Y 18
-#define TXT_CONTNOSAVE_Y 38
+//#define TXT_SAVEQUIT_Y 18
+//#define TXT_SAVE_EXIT_GAME_Y 38
+#define TXT_CONTNOSAVE_Y 18
 #else
 #define TXT_SAVECONT_Y 0
-#define TXT_SAVEQUIT_Y 20
-#define TXT_CONTNOSAVE_Y 40
+//#define TXT_SAVEQUIT_Y 20
+//#define TXT_SAVE_EXIT_GAME_Y 40
+#define TXT_CONTNOSAVE_Y 20
 #endif
 
 #ifdef VERSION_EU
@@ -2954,28 +3195,39 @@ void render_save_confirmation(s16 x, s16 y, s8 *index, s16 sp6e)
         { TEXT_SAVE_AND_QUIT_FR },
         { TEXT_SAVE_AND_QUIT_DE }
     };
+
+    u8 textSaveExitGame[][26] = { // New function to exit game
+        { TEXT_SAVE_EXIT_GAME },
+        { TEXT_SAVE_EXIT_GAME_FR },
+        { TEXT_SAVE_EXIT_GAME_DE }
+    };
+
     u8 textContinueWithoutSaveArr[][27] = {
         { TEXT_CONTINUE_WITHOUT_SAVING },
         { TEXT_CONTINUE_WITHOUT_SAVING_FR },
         { TEXT_CONTINUE_WITHOUT_SAVING_DE }
     };
+
 #define textSaveAndContinue textSaveAndContinueArr[gInGameLanguage]
 #define textSaveAndQuit textSaveAndQuitArr[gInGameLanguage]
+#define textSaveExitGame textSaveExitGame[gInGameLanguage]
 #define textContinueWithoutSave textContinueWithoutSaveArr[gInGameLanguage]
     s16 xOffset = get_str_x_pos_from_center(160, textContinueWithoutSaveArr[gInGameLanguage], 12.0f);
 #else
     u8 textSaveAndContinue[] = { TEXT_SAVE_AND_CONTINUE };
-    u8 textSaveAndQuit[] = { TEXT_SAVE_AND_QUIT };
+    //u8 textSaveAndQuit[] = { TEXT_SAVE_AND_QUIT };
+    //u8 textSaveExitGame[] = { TEXT_SAVE_EXIT_GAME };
     u8 textContinueWithoutSave[] = { TEXT_CONTINUE_WITHOUT_SAVING };
 #endif
 
-    handle_menu_scrolling(MENU_SCROLL_VERTICAL, index, 1, 3);
+    handle_menu_scrolling(MENU_SCROLL_VERTICAL, index, 1, 2); // decreased to '2' to prevent Exit Game
 
     gSPDisplayList(gDisplayListHead++, dl_ia_text_begin);
     gDPSetEnvColor(gDisplayListHead++, 255, 255, 255, gDialogTextAlpha);
 
     print_generic_string(TXT_SAVEOPTIONS_X, y + TXT_SAVECONT_Y, textSaveAndContinue);
-    print_generic_string(TXT_SAVEOPTIONS_X, y - TXT_SAVEQUIT_Y, textSaveAndQuit);
+    //print_generic_string(TXT_SAVEOPTIONS_X, y - TXT_SAVEQUIT_Y, textSaveAndQuit);
+    //print_generic_string(TXT_SAVEOPTIONS_X, y - TXT_SAVE_EXIT_GAME_Y, textSaveExitGame);
     print_generic_string(TXT_SAVEOPTIONS_X, y - TXT_CONTNOSAVE_Y, textContinueWithoutSave);
 
     gSPDisplayList(gDisplayListHead++, dl_ia_text_end);
@@ -2999,7 +3251,7 @@ s16 render_course_complete_screen(void) {
             render_course_complete_lvl_info_and_hud_str();
             if (gCourseDoneMenuTimer > 100 && gCourseCompleteCoinsEqual == 1) {
                 gDialogBoxState = DIALOG_STATE_VERTICAL;
-                level_set_transition(-1, 0);
+                //level_set_transition(-1, NULL);
                 gDialogTextAlpha = 0;
                 gDialogLineNum = 1;
             }
@@ -3012,16 +3264,15 @@ s16 render_course_complete_screen(void) {
 #else
             render_save_confirmation(100, 86, &gDialogLineNum, 20);
 #endif
-
             if (gCourseDoneMenuTimer > 110
-                && (gPlayer3Controller->buttonPressed & A_BUTTON
-                 || gPlayer3Controller->buttonPressed & START_BUTTON
+                && (gPlayer1Controller->buttonPressed & A_BUTTON
+                 || gPlayer1Controller->buttonPressed & START_BUTTON
 #ifdef VERSION_EU
-                 || gPlayer3Controller->buttonPressed & Z_TRIG
+                 || gPlayer1Controller->buttonPressed & Z_TRIG
 #endif
                 )) {
-                level_set_transition(0, 0);
-                play_sound(SOUND_MENU_STAR_SOUND, gDefaultSoundArgs);
+                level_set_transition(0, NULL);
+                play_sound(SOUND_MENU_STAR_SOUND, gGlobalSoundSource);
                 gDialogBoxState = DIALOG_STATE_OPENING;
                 gMenuMode = -1;
                 num = gDialogLineNum;
@@ -3045,7 +3296,7 @@ s16 render_course_complete_screen(void) {
 }
 
 // Only case 1 and 2 are used
-s16 render_menus_and_dialogs() {
+s16 render_menus_and_dialogs(void) {
     s16 mode = 0;
 
     create_dl_ortho_matrix();

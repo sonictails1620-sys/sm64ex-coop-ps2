@@ -9,8 +9,6 @@
 #include "types.h"
 #include "memory.h"
 
-#define GFX_POOL_SIZE 6400
-
 struct GfxPool {
     Gfx buffer[GFX_POOL_SIZE];
     struct SPTask spTask;
@@ -24,7 +22,7 @@ struct DemoInput
     u8 buttonMask;
 };
 
-extern struct Controller gControllers[3];
+extern struct Controller gControllers[MAX_PLAYERS];
 extern OSContStatus gControllerStatuses[4];
 extern OSContPad gControllerPads[4];
 extern OSMesgQueue gGameVblankQueue;
@@ -34,7 +32,7 @@ extern OSMesg D_80339CD4;
 extern struct VblankHandler gGameVblankHandler;
 extern uintptr_t gPhysicalFrameBuffers[3];
 extern uintptr_t gPhysicalZBuffer;
-extern void *D_80339CF0;
+extern void *D_80339CF0[MAX_PLAYERS];
 extern void *D_80339CF4;
 extern struct SPTask *gGfxSPTask;
 extern Gfx *gDisplayListHead;
@@ -43,7 +41,7 @@ extern struct GfxPool *gGfxPool;
 extern u8 gControllerBits;
 extern s8 gEepromProbe;
 
-extern void (*D_8032C6A0)(void);
+extern void (*gGoddardVblankCallback)(void);
 extern struct Controller *gPlayer1Controller;
 extern struct Controller *gPlayer2Controller;
 extern struct Controller *gPlayer3Controller;
@@ -53,7 +51,7 @@ extern struct DemoInput gRecordedDemoInput;
 
 // this area is the demo input + the header. when the demo is loaded in, there is a header the size
 // of a single word next to the input list. this word is the current ID count.
-extern struct MarioAnimation D_80339D10;
+extern struct MarioAnimation D_80339D10[MAX_PLAYERS];
 extern struct MarioAnimation gDemo;
 
 extern u8 gMarioAnims[];

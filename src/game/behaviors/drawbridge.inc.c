@@ -1,22 +1,40 @@
 // drawbridge.c.inc
 
-void bhv_lll_drawbridge_spawner_loop(void) {
-    struct Object *drawbridge1, *drawbridge2;
+void bhv_lll_drawbridge_spawner_init(void) {
+    struct Object *drawbridge[2];
 
-    drawbridge1 = spawn_object(o, MODEL_LLL_DRAWBRIDGE_PART, bhvLllDrawbridge);
-    drawbridge1->oMoveAngleYaw = o->oMoveAngleYaw;
-    drawbridge1->oPosX += coss(o->oMoveAngleYaw) * 640.0f;
-    drawbridge1->oPosZ += sins(o->oMoveAngleYaw) * 640.0f;
+    drawbridge[0] = spawn_object(o, MODEL_LLL_DRAWBRIDGE_PART, bhvLllDrawbridge);
+    if (drawbridge[0] != NULL) {
+        drawbridge[0]->oMoveAngleYaw = o->oMoveAngleYaw;
+        drawbridge[0]->oPosX += coss(o->oMoveAngleYaw) * 640.0f;
+        drawbridge[0]->oPosZ += sins(o->oMoveAngleYaw) * 640.0f;
+    }
 
-    drawbridge2 = spawn_object(o, MODEL_LLL_DRAWBRIDGE_PART, bhvLllDrawbridge);
-    drawbridge2->oMoveAngleYaw = o->oMoveAngleYaw + 0x8000;
-    drawbridge2->oPosX += coss(o->oMoveAngleYaw) * -640.0f;
-    drawbridge2->oPosZ += sins(o->oMoveAngleYaw) * -640.0f;
+    drawbridge[1] = spawn_object(o, MODEL_LLL_DRAWBRIDGE_PART, bhvLllDrawbridge);
+    if (drawbridge[1] != NULL) {
+        drawbridge[1]->oMoveAngleYaw = o->oMoveAngleYaw + 0x8000;
+        drawbridge[1]->oPosX += coss(o->oMoveAngleYaw) * -640.0f;
+        drawbridge[1]->oPosZ += sins(o->oMoveAngleYaw) * -640.0f;
+    }
 
-    o->activeFlags = ACTIVE_FLAG_DEACTIVATED;
+    if (!sync_object_is_initialized(o->oSyncID)) {
+        sync_object_init(o, 3000.0f);
+        for (s32 i = 0; i < 2; i++) {
+            if (drawbridge[i] == NULL) { continue; }
+            sync_object_init_field(o, &drawbridge[i]->oFaceAngleRoll);
+            sync_object_init_field(o, &drawbridge[i]->oAction);
+            sync_object_init_field(o, &drawbridge[i]->oPrevAction);
+            sync_object_init_field(o, &drawbridge[i]->oTimer);
+        }
+    }
+
+    //o->activeFlags = ACTIVE_FLAG_DEACTIVATED;
 }
 
+void bhv_lll_drawbridge_spawner_loop(void) { }
+
 void bhv_lll_drawbridge_loop(void) {
+
     s32 globalTimer = gGlobalTimer;
 
     switch (o->oAction) {

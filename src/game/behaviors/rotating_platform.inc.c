@@ -8,18 +8,31 @@ struct WFRotatingPlatformData sWFRotatingPlatformData[] = {
     { 0, 150, wdw_seg7_collision_070186B4, 1000 }
 };
 
+static void bhv_wf_rotating_wooden_platform_run_once(void) {
+    if (o->oAction != 0) {
+        cur_obj_play_sound_1(SOUND_ENV_ELEVATOR2);
+    }
+    load_object_collision_model();
+}
+
+void bhv_wf_rotating_wooden_platform_init(void) {
+    o->areaTimerType = AREA_TIMER_TYPE_LOOP;
+    o->areaTimer = 0;
+    o->areaTimerDuration = 380;
+    o->areaTimerRunOnceCallback = bhv_wf_rotating_wooden_platform_run_once;
+}
+
 void bhv_wf_rotating_wooden_platform_loop(void) {
     if (o->oAction == 0) {
         o->oAngleVelYaw = 0;
         if (o->oTimer > 60) {
             o->oAction++;
-            ; // needed to match
         }
     } else {
         o->oAngleVelYaw = 0x100;
-        if (o->oTimer > 126)
+        if (o->oTimer > 126) {
             o->oAction = 0;
-        cur_obj_play_sound_1(SOUND_ENV_ELEVATOR2);
+        }
     }
     cur_obj_rotate_face_angle_using_vel();
 }

@@ -11,21 +11,23 @@
 #define TIMER_CONTROL_STOP  2
 #define TIMER_CONTROL_HIDE  3
 
-#define WARP_OP_NONE          0x00
-#define WARP_OP_UNKNOWN_01    0x01
-#define WARP_OP_UNKNOWN_02    0x02
-#define WARP_OP_WARP_DOOR     0x03
-#define WARP_OP_WARP_OBJECT   0x04
-#define WARP_OP_TELEPORT      0x05
-#define WARP_OP_STAR_EXIT     0x11
-#define WARP_OP_DEATH         0x12
-#define WARP_OP_WARP_FLOOR    0x13
-#define WARP_OP_GAME_OVER     0x14
-#define WARP_OP_CREDITS_END   0x15
-#define WARP_OP_DEMO_NEXT     0x16
-#define WARP_OP_CREDITS_START 0x17
-#define WARP_OP_CREDITS_NEXT  0x18
-#define WARP_OP_DEMO_END      0x19
+#define WARP_OP_NONE                      0x00
+#define WARP_OP_LOOK_UP                   0x01
+#define WARP_OP_SPIN_SHRINK               0x02
+#define WARP_OP_WARP_DOOR                 0x03
+#define WARP_OP_WARP_OBJECT               0x04
+#define WARP_OP_TELEPORT                  0x05
+#define WARP_OP_STAR_EXIT                 0x11
+#define WARP_OP_DEATH                     0x12
+#define WARP_OP_WARP_FLOOR                0x13
+#define WARP_OP_GAME_OVER                 0x14
+#define WARP_OP_CREDITS_END               0x15
+#define WARP_OP_DEMO_NEXT                 0x16
+#define WARP_OP_CREDITS_START             0x17
+#define WARP_OP_CREDITS_NEXT              0x18
+#define WARP_OP_DEMO_END                  0x19
+#define WARP_OP_FORCE_SYNC                0x20
+#define WARP_OP_EXIT                      0x21
 
 #define WARP_OP_TRIGGERS_LEVEL_SELECT 0x10
 
@@ -49,6 +51,10 @@
 #define MARIO_SPAWN_LAUNCH_DEATH          0x25
 #define MARIO_SPAWN_UNKNOWN_27            0x27
 
+#define WARP_TYPE_NOT_WARPING 0
+#define WARP_TYPE_CHANGE_LEVEL 1
+#define WARP_TYPE_CHANGE_AREA 2
+#define WARP_TYPE_SAME_AREA 3
 
 struct CreditsEntry
 {
@@ -71,6 +77,9 @@ extern s16 sTransitionTimer;
 extern void (*sTransitionUpdate)(s16 *);
 extern u8 unused3[4];
 
+extern s16 gChangeLevel;
+extern s16 gChangeActNum;
+
 struct WarpDest {
     u8 type;
     u8 levelNum;
@@ -79,7 +88,18 @@ struct WarpDest {
     u32 arg;
 };
 
+struct SavedWarpValues {
+    u8 received;
+    struct WarpDest warpDest;
+    s8 inWarpCheckpoint;
+    s16 ttcSpeedSetting;
+    s16 D_80339EE0;
+    f32 paintingMarioYEntry;
+};
+
 extern struct WarpDest sWarpDest;
+extern s8 sWarpCheckpointActive;
+extern u8 gRejectInstantWarp;
 
 extern s16 D_80339EE0;
 extern s16 sDelayedWarpOp;
@@ -100,7 +120,10 @@ struct HudDisplay {
 };
 
 extern struct HudDisplay gHudDisplay;
-extern s8 gShouldNotPlayCastleMusic;
+extern s8 gNeverEnteredCastle;
+
+extern u32 gControlTimerStartNat;
+extern u32 gControlTimerStopNat;
 
 enum HUDDisplayFlag {
     HUD_DISPLAY_FLAG_LIVES = 0x0001,
@@ -116,7 +139,7 @@ enum HUDDisplayFlag {
     HUD_DISPLAY_DEFAULT = HUD_DISPLAY_FLAG_LIVES | HUD_DISPLAY_FLAG_COIN_COUNT | HUD_DISPLAY_FLAG_STAR_COUNT | HUD_DISPLAY_FLAG_CAMERA_AND_POWER | HUD_DISPLAY_FLAG_KEYS | HUD_DISPLAY_FLAG_UNKNOWN_0020
 };
 
-
+u8 level_control_timer_running(void);
 u16 level_control_timer(s32 timerOp);
 void fade_into_special_warp(u32 arg, u32 color);
 void load_level_init_text(u32 arg);
@@ -128,5 +151,14 @@ s32 lvl_init_from_save_file(UNUSED s16 arg0, s32 levelNum);
 s32 lvl_set_current_level(UNUSED s16 arg0, s32 levelNum);
 s32 lvl_play_the_end_screen_sound(UNUSED s16 arg0, UNUSED s32 arg1);
 void basic_update(UNUSED s16 *arg);
+
+s32 init_level(void);
+
+void star_select_finish_selection(void);
+
+s32 lvl_exiting_credits(UNUSED s16 arg0, UNUSED s32 arg1);
+
+void fake_lvl_init_from_save_file(void);
+void lvl_skip_credits(void);
 
 #endif // LEVEL_UPDATE_H

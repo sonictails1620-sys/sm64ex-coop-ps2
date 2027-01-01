@@ -40,9 +40,16 @@ void spawn_mr_i_particle(void) {
     struct Object *particle;
     f32 sp18 = o->header.gfx.scale[1];
     particle = spawn_object(o, MODEL_PURPLE_MARBLE, bhvMrIParticle);
-    particle->oPosY += 50.0f * sp18;
-    particle->oPosX += sins(o->oMoveAngleYaw) * 90.0f * sp18;
-    particle->oPosZ += coss(o->oMoveAngleYaw) * 90.0f * sp18;
+    if (particle != NULL) {
+        particle->oPosY += 50.0f * sp18;
+        particle->oPosX += sins(o->oMoveAngleYaw) * 90.0f * sp18;
+        particle->oPosZ += coss(o->oMoveAngleYaw) * 90.0f * sp18;
+
+        struct Object* spawn_objects[] = { particle };
+        u32 models[] = { MODEL_PURPLE_MARBLE };
+        network_send_spawn_objects(spawn_objects, models, 1);
+    }
+
     cur_obj_play_sound_2(SOUND_OBJ_MRI_SHOOT);
 }
 
@@ -109,7 +116,8 @@ void mr_i_act_3(void) {
             o->oMrISize = sp1C * 0.6;
             if (o->oBehParams2ndByte) {
                 o->oPosY += 100.0f;
-                spawn_default_star(1370, 2000.0f, -320.0f);
+                f32* starPos = gLevelValues.starPositions.MrIStarPos;
+                spawn_default_star(starPos[0], starPos[1], starPos[2]);
                 obj_mark_for_deletion(o);
             } else
                 cur_obj_spawn_loot_blue_coin();
@@ -123,6 +131,9 @@ void mr_i_act_3(void) {
 }
 
 void mr_i_act_2(void) {
+    struct MarioState* marioState = nearest_mario_state_to_object(o);
+    struct Object* player = marioState->marioObj;
+    s32 distanceToPlayer = dist_between_objects(o, player);
     s16 sp1E;
     s16 sp1C;
     sp1E = o->oMoveAngleYaw;
@@ -135,8 +146,8 @@ void mr_i_act_2(void) {
         o->oMrIUnk100 = 0;
         o->oMrIUnk104 = 0;
     }
-    obj_turn_toward_object(o, gMarioObject, 0x10, 0x800);
-    obj_turn_toward_object(o, gMarioObject, 0x0F, 0x400);
+    obj_turn_toward_object(o, player, 0x10, 0x800);
+    obj_turn_toward_object(o, player, 0x0F, 0x400);
     sp1C = sp1E - (s16)(o->oMoveAngleYaw);
     if (!sp1C) {
         o->oMrIUnkFC = 0;
@@ -167,7 +178,9 @@ void mr_i_act_2(void) {
         if (o->oMrIUnk104 == o->oMrIUnk108)
             o->oMrIUnk110 = 1;
         if (o->oMrIUnk104 == o->oMrIUnk108 + 20) {
-            spawn_mr_i_particle();
+            if (marioState->playerIndex == 0) {
+                spawn_mr_i_particle();
+            }
             o->oMrIUnk104 = 0;
             o->oMrIUnk108 = (s32)(random_float() * 50.0f + 50.0f);
         }
@@ -176,17 +189,20 @@ void mr_i_act_2(void) {
         o->oMrIUnk104 = 0;
         o->oMrIUnk108 = (s32)(random_float() * 50.0f + 50.0f);
     }
-    if (o->oDistanceToMario > 800.0f)
+    if (distanceToPlayer > 800.0f)
         o->oAction = 1;
 }
 
 void mr_i_act_1(void) {
+    struct MarioState* marioState = nearest_mario_state_to_object(o);
+    struct Object* player = marioState->marioObj;
+    s32 distanceToPlayer = dist_between_objects(o, player);
     s16 sp1E;
     s16 sp1C;
     s16 sp1A;
-    sp1E = obj_angle_to_object(o, gMarioObject);
+    sp1E = obj_angle_to_object(o, player);
     sp1C = abs_angle_diff(o->oMoveAngleYaw, sp1E);
-    sp1A = abs_angle_diff(o->oMoveAngleYaw, gMarioObject->oFaceAngleYaw);
+    sp1A = abs_angle_diff(o->oMoveAngleYaw, player->oFaceAngleYaw);
     if (o->oTimer == 0) {
         cur_obj_become_tangible();
         o->oMoveAnglePitch = 0;
@@ -198,10 +214,14 @@ void mr_i_act_1(void) {
             o->oAngleVelYaw = 256;
     }
     if (sp1C < 1024 && sp1A > 0x4000) {
-        if (o->oDistanceToMario < 700.0f)
-            o->oAction = 2;
-        else
+        if (distanceToPlayer < 700.0f) {
+            if (marioState->playerIndex == 0) {
+                o->oAction = 2;
+                network_send_object(o);
+            }
+        } else {
             o->oMrIUnk104++;
+        }
     } else {
         o->oMoveAngleYaw += o->oAngleVelYaw;
         o->oMrIUnk104 = 30;
@@ -211,11 +231,16 @@ void mr_i_act_1(void) {
     if (o->oMrIUnk108 + 80 < o->oMrIUnk104) {
         o->oMrIUnk104 = 0;
         o->oMrIUnk108 = random_float() * 80.0f;
-        spawn_mr_i_particle();
+        if (marioState->playerIndex == 0) {
+            spawn_mr_i_particle();
+        }
     }
 }
 
 void mr_i_act_0(void) {
+    struct Object* player = nearest_player_to_object(o);
+    s32 distanceToPlayer = dist_between_objects(o, player);
+
 #ifndef VERSION_JP
     obj_set_angle(o, 0, 0, 0);
 #else
@@ -226,7 +251,7 @@ void mr_i_act_0(void) {
     cur_obj_scale(o->oBehParams2ndByte + 1);
     if (o->oTimer == 0)
         cur_obj_set_pos_to_home();
-    if (o->oDistanceToMario < 1500.0f)
+    if (distanceToPlayer < 1500.0f)
         o->oAction = 1;
 }
 
@@ -245,10 +270,22 @@ struct ObjectHitbox sMrIHitbox = {
 };
 
 void bhv_mr_i_loop(void) {
+    if (!sync_object_is_initialized(o->oSyncID)) {
+        struct SyncObject* so = sync_object_init(o, SYNC_DISTANCE_ONLY_EVENTS);
+        if (so) {
+            so->fullObjectSync = TRUE;
+        }
+    }
+
+    struct Object* player = nearest_player_to_object(o);
+    s32 distanceToPlayer = dist_between_objects(o, player);
+
     obj_set_hitbox(o, &sMrIHitbox);
     cur_obj_call_action_function(sMrIActions);
-    if (o->oAction != 3)
-        if (o->oDistanceToMario > 3000.0f || o->activeFlags & ACTIVE_FLAG_IN_DIFFERENT_ROOM)
+    if (o->oAction != 3) {
+        if (distanceToPlayer > 3000.0f || o->activeFlags & ACTIVE_FLAG_IN_DIFFERENT_ROOM) {
             o->oAction = 0;
+        }
+    }
     o->oInteractStatus = 0;
 }

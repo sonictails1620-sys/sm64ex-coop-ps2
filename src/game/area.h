@@ -7,6 +7,8 @@
 #include "camera.h"
 #include "engine/graph_node.h"
 
+#define MAX_LOADED_GRAPH_NODES 0x100
+
 struct WarpNode
 {
     /*00*/ u8 id;
@@ -79,6 +81,12 @@ struct Area
     /*0x34*/ u8 dialog[2]; // Level start dialog number (set by level script cmd 0x30)
     /*0x36*/ u16 musicParam;
     /*0x38*/ u16 musicParam2;
+    /*????*/ u8 cachedBehaviors[256];
+    /*????*/ Vec3f cachedPositions[256];
+    /*????*/ u32 localAreaTimer;
+    /*????*/ u8 *macroObjectsAltered;
+    /*????*/ u8 numRedCoins;
+    /*????*/ u8 numSecrets;
 };
 
 // All the transition data to be used in screen_transition.c
@@ -125,6 +133,7 @@ extern struct Area gAreaData[];
 extern struct WarpTransition gWarpTransition;
 extern s16 gCurrCourseNum;
 extern s16 gCurrActNum;
+extern s16 gCurrActStarNum;
 extern s16 gCurrAreaIndex;
 extern s16 gSavedCourseNum;
 extern s16 gPauseScreenMode;
@@ -138,6 +147,14 @@ extern struct Area *gCurrentArea;
 extern s16 gCurrSaveFileNum;
 extern s16 gCurrLevelNum;
 
+extern u32 gSpawnedStarDefault[];
+extern u8 gSpawnedStarDefaultCount;
+extern u32 gSpawnedStarNLE[];
+extern u8 gSpawnedStarNLECount;
+extern u32 gSpawnedStarRed[];
+extern u8 gSpawnedStarRedCount;
+extern u32 gSpawnedStarHidden[];
+extern u8 gSpawnedStarHiddenCount;
 
 void override_viewport_and_clip(Vp *a, Vp *b, u8 c, u8 d, u8 e);
 void print_intro_text(void);
@@ -154,5 +171,7 @@ void area_update_objects(void);
 void play_transition(s16 transType, s16 time, u8 red, u8 green, u8 blue);
 void play_transition_after_delay(s16 transType, s16 time, u8 red, u8 green, u8 blue, s16 delay);
 void render_game(void);
+
+void get_area_minimum_y(u8* hasMinY, f32* minY);
 
 #endif // AREA_H

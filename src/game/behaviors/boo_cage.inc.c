@@ -21,6 +21,26 @@ static struct ObjectHitbox sBooCageHitbox = {
     /* hurtboxHeight: */ 0,
 };
 
+static void bhv_boo_cage_on_received_post(UNUSED u8 localIndex) {
+    if (o->oAction > BOO_CAGE_ACT_ON_GROUND) {
+        o->oAction = BOO_CAGE_ACT_ON_GROUND;
+    }
+    o->parentObj = NULL;
+}
+
+void bhv_boo_cage_init(void) {
+    struct SyncObject* so = sync_object_init(o, SYNC_DISTANCE_ONLY_EVENTS);
+    if (so == NULL) { return; }
+    so->on_received_post = bhv_boo_cage_on_received_post;
+    sync_object_init_field(o, &o->oAction);
+    sync_object_init_field(o, &o->oPosX);
+    sync_object_init_field(o, &o->oPosY);
+    sync_object_init_field(o, &o->oPosZ);
+    sync_object_init_field(o, &o->oVelX);
+    sync_object_init_field(o, &o->oVelY);
+    sync_object_init_field(o, &o->oVelZ);
+}
+
 /**
  * Update function for bhvBooCage.
  */
@@ -41,10 +61,17 @@ void bhv_boo_cage_loop(void) {
             // If the cage's parent boo is killed, set the action to BOO_CAGE_ACT_FALLING,
             // give the cage an initial Y velocity of 60 units/frame, and play the puzzle jingle.
             // Otherwise, stay inside the boo.
-            if (o->parentObj->oBooDeathStatus != BOO_DEATH_STATUS_ALIVE) {
+            if (o->parentObj == NULL || o->parentObj->behavior != smlua_override_behavior(bhvBooWithCage) || o->parentObj->oBooDeathStatus != BOO_DEATH_STATUS_ALIVE) {
                 o->oAction++;
                 o->oVelY = 60.0f;
-                play_puzzle_jingle();
+                if (o->parentObj != NULL && o->parentObj->behavior == smlua_override_behavior(bhvBooWithCage)) {
+                    play_puzzle_jingle();
+                }
+                struct MarioState* marioState = nearest_mario_state_to_object(o);
+                if (marioState->playerIndex == 0) {
+                    network_send_object(o);
+                }
+                o->parentObj = NULL;
             } else {
                 obj_copy_pos_and_angle(o, o->parentObj);
             }
@@ -75,6 +102,11 @@ void bhv_boo_cage_loop(void) {
             if (o->oMoveFlags
                 & (OBJ_MOVE_UNDERWATER_ON_GROUND | OBJ_MOVE_AT_WATER_SURFACE | OBJ_MOVE_ON_GROUND)) {
                 o->oAction++;
+
+                struct MarioState* marioState = nearest_mario_state_to_object(o);
+                if (marioState->playerIndex == 0) {
+                    network_send_object(o);
+                }
             }
 
             break;
@@ -86,7 +118,7 @@ void bhv_boo_cage_loop(void) {
             cur_obj_scale(1.0f);
 
             // Set the action to BOO_CAGE_ACT_MARIO_JUMPING_IN when Mario jumps in.
-            if (obj_check_if_collided_with_object(o, gMarioObject)) {
+            if (obj_check_if_collided_with_object(o, gMarioStates[0].marioObj)) {
                 o->oAction++;
             }
 

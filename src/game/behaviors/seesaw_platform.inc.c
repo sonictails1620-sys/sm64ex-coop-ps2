@@ -23,23 +23,50 @@ void bhv_seesaw_platform_init(void) {
     if (o->oBehParams2ndByte == 2) {
         o->oCollisionDistance = 2000.0f;
     }
+
+    if (!sync_object_is_initialized(o->oSyncID)) {
+        struct SyncObject *so = sync_object_init(o, 1000.0f);
+        if (so) {
+            sync_object_init_field(o, &o->oSeesawPlatformPitchVel);
+            sync_object_init_field(o, &o->oFaceAnglePitch);
+        }
+    }
 }
 
 /**
  * Update function for bhvSeesawPlatform.
  */
 void bhv_seesaw_platform_update(void) {
-    UNUSED s32 startPitch = o->oFaceAnglePitch;
     o->oFaceAnglePitch += (s32) o->oSeesawPlatformPitchVel;
 
     if (absf(o->oSeesawPlatformPitchVel) > 10.0f) {
         cur_obj_play_sound_1(SOUND_ENV_BOAT_ROCKING1);
     }
 
-    if (gMarioObject->platform == o) {
+    f32 x = 0;
+    f32 y = 0;
+    f32 z = 0;
+    u8 playersTouched = 0;
+    for (s32 i = 0; i < MAX_PLAYERS; i++) {
+        if (!is_player_active(&gMarioStates[i])) { continue; }
+        if (gMarioStates[i].marioObj->platform == o) {
+            x += gMarioStates[i].marioObj->oPosX;
+            y += gMarioStates[i].marioObj->oPosY;
+            z += gMarioStates[i].marioObj->oPosZ;
+            playersTouched++;
+        }
+    }
+
+    if (playersTouched > 0) {
+        x /= (f32)playersTouched;
+        y /= (f32)playersTouched;
+        z /= (f32)playersTouched;
+
+        s32 distanceToPlayer = dist_between_object_and_point(o, x, y, z);
+        s32 angleToPlayer = obj_angle_to_point(o, x, z);
+
         // Rotate toward mario
-        f32 rotation = o->oDistanceToMario * coss(o->oAngleToMario - o->oMoveAngleYaw);
-        UNUSED s32 unused;
+        f32 rotation = distanceToPlayer * coss(angleToPlayer - o->oMoveAngleYaw);
 
         // Deceleration is faster than acceleration
         if (o->oSeesawPlatformPitchVel * rotation < 0) {

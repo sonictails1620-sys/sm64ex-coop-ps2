@@ -13,6 +13,7 @@
 #include "geo_misc.h"
 #include "rendering_graph_node.h"
 #include "object_list_processor.h"
+#include "data/dynos.c.h"
 
 /**
  * This file contains functions for generating display lists with moving textures
@@ -308,9 +309,9 @@ Gfx *geo_wdw_set_initial_water_level(s32 callContext, UNUSED struct GraphNode *n
 
     // Why was this global variable needed when they could just check for GEO_CONTEXT_AREA_LOAD?
     if (callContext != GEO_CONTEXT_RENDER) {
-        gWdwWaterLevelSet = 0;
+        gWdwWaterLevelSet = FALSE;
     } else if (callContext == GEO_CONTEXT_RENDER && gEnvironmentRegions != NULL
-               && gWdwWaterLevelSet == 0) {
+               && !gWdwWaterLevelSet) {
         if (gPaintingMarioYEntry <= 1382.4) {
             wdwWaterHeight = 31;
         } else if (gPaintingMarioYEntry >= 1600.0) {
@@ -321,7 +322,7 @@ Gfx *geo_wdw_set_initial_water_level(s32 callContext, UNUSED struct GraphNode *n
         for (i = 0; i < *gEnvironmentRegions; i++) {
             gEnvironmentRegions[i * 6 + 6] = wdwWaterHeight;
         }
-        gWdwWaterLevelSet = 1;
+        gWdwWaterLevelSet = TRUE;
     }
     return NULL;
 }
@@ -444,14 +445,13 @@ Gfx *movtex_gen_from_quad(s16 y, struct MovtexQuad *quad) {
 
     // Only add commands to change the texture when necessary
     if (textureId != gMovetexLastTextureId) {
-        if (textureId == TEXTURE_MIST) { // an ia16 texture
-            if (0) {
-            }
-            gLoadBlockTexture(gfx++, 32, 32, G_IM_FMT_IA, gMovtexIdToTexture[textureId]);
-        } else { // any rgba16 texture
-            gLoadBlockTexture(gfx++, 32, 32, G_IM_FMT_RGBA, gMovtexIdToTexture[textureId]);
-            if (0) {
-            }
+        switch (textureId) {
+            case TEXTURE_MIST: // an ia16 texture
+                gLoadBlockTexture(gfx++, 32, 32, G_IM_FMT_IA, gMovtexIdToTexture[textureId]);
+                break;
+            default: // any rgba16 texture
+                gLoadBlockTexture(gfx++, 32, 32, G_IM_FMT_RGBA, gMovtexIdToTexture[textureId]);
+                break;
         }
         gMovetexLastTextureId = textureId;
     }
@@ -590,7 +590,7 @@ void *get_quad_collection_from_id(u32 id) {
         case TTM_MOVTEX_PUDDLE:
             return ttm_movtex_puddle;
         default:
-            return NULL;
+            return dynos_movtexqc_get_from_id(id);
     }
 }
 
@@ -622,33 +622,30 @@ void movtex_change_texture_format(u32 quadCollectionId, Gfx **gfx) {
  */
 Gfx *geo_movtex_draw_water_regions(s32 callContext, struct GraphNode *node, UNUSED Mat4 mtx) {
     Gfx *gfxHead = NULL;
-    Gfx *gfx = NULL;
-    Gfx *subList;
-    void *quadCollection;
-    struct GraphNodeGenerated *asGenerated;
-    s16 numWaterBoxes;
-    s16 waterId;
-    s16 waterY;
-    s32 i;
 
     if (callContext == GEO_CONTEXT_RENDER) {
         gMovtexVtxColor = MOVTEX_VTX_COLOR_DEFAULT;
         if (gEnvironmentRegions == NULL) {
             return NULL;
         }
-        numWaterBoxes = gEnvironmentRegions[0];
+        s16 numWaterBoxes = gEnvironmentRegions[0];
         gfxHead = alloc_display_list((numWaterBoxes + 3) * sizeof(*gfxHead));
         if (gfxHead == NULL) {
             return NULL;
-        } else {
-            gfx = gfxHead;
         }
-        asGenerated = (struct GraphNodeGenerated *) node;
+        
+        Gfx *gfx = gfxHead;
+            
+        struct GraphNodeGenerated *asGenerated = (struct GraphNodeGenerated *) node;
+        if (asGenerated == NULL) {
+            return NULL;
+        }
+        
         if (asGenerated->parameter == JRB_MOVTEX_INTIAL_MIST) {
             if (gLakituState.goalPos[1] < 1024.0) { // if camera under water
                 return NULL;
             }
-            if (save_file_get_star_flags(gCurrSaveFileNum - 1, 2) & 1) { // first level in JRB complete
+            if (save_file_get_star_flags(gCurrSaveFileNum - 1, COURSE_JRB - 1) & 1) { // first star in JRB complete
                 return NULL;
             }
         } else if (asGenerated->parameter == HMC_MOVTEX_TOXIC_MAZE_MIST) {
@@ -656,22 +653,75 @@ Gfx *geo_movtex_draw_water_regions(s32 callContext, struct GraphNode *node, UNUS
         } else if (asGenerated->parameter == SSL_MOVTEX_TOXBOX_QUICKSAND_MIST) {
             gMovtexVtxColor = MOVTEX_VTX_COLOR_RED;
         }
-        quadCollection = get_quad_collection_from_id(asGenerated->parameter);
+        
+        void *quadCollection = get_quad_collection_from_id(asGenerated->parameter);
         if (quadCollection == NULL) {
             return NULL;
         }
 
-        asGenerated->fnNode.node.flags =
-            (asGenerated->fnNode.node.flags & 0xFF) | (LAYER_TRANSPARENT_INTER << 8);
+        asGenerated->fnNode.node.flags = (asGenerated->fnNode.node.flags & 0xFF) | (LAYER_TRANSPARENT_INTER << 8);
 
         movtex_change_texture_format(asGenerated->parameter, &gfx);
         gMovetexLastTextureId = -1;
-        for (i = 0; i < numWaterBoxes; i++) {
-            waterId = gEnvironmentRegions[i * 6 + 1];
-            waterY = gEnvironmentRegions[i * 6 + 6];
-            subList = movtex_gen_quads_id(waterId, waterY, quadCollection);
-            if (subList != NULL)
+        for (s32 i = 0; i < numWaterBoxes; i++) {
+            s16 waterId = gEnvironmentRegions[i * 6 + 1];
+            s16 waterY = gEnvironmentRegions[i * 6 + 6];
+            Gfx *subList = movtex_gen_quads_id(waterId, waterY, quadCollection);
+            if (subList != NULL) {
                 gSPDisplayList(gfx++, VIRTUAL_TO_PHYSICAL(subList));
+            }
+        }
+        gSPDisplayList(gfx++, dl_waterbox_end);
+        gSPEndDisplayList(gfx);
+    }
+    return gfxHead;
+}
+
+/**
+ * Geo script responsible for drawing quads with a moving texture at the height
+ * of the corresponding water region for DynOS. The node's parameter determines which quad
+ * collection is drawn, see moving_texture.h.
+ */
+Gfx *geo_movtex_draw_water_regions_ext(s32 callContext, struct GraphNode *node, UNUSED Mat4 mtx) {
+    Gfx *gfxHead = NULL;
+    void *quadCollection = NULL;
+
+    if (callContext == GEO_CONTEXT_RENDER) {
+        if (gEnvironmentRegions == NULL) {
+            return NULL;
+        }
+        
+        gMovtexVtxColor = MOVTEX_VTX_COLOR_DEFAULT;
+        
+        s16 numWaterBoxes = gEnvironmentRegions[0];
+        gfxHead = alloc_display_list((numWaterBoxes + 3) * sizeof(*gfxHead));
+        if (gfxHead == NULL) {
+            return NULL;
+        }
+        
+        Gfx *gfx = gfxHead;
+            
+        struct GraphNodeGenerated *asGenerated = (struct GraphNodeGenerated *) node;
+        if (asGenerated == NULL) {
+            return NULL;
+        }
+        
+        quadCollection = dynos_movtexqc_get_from_index(asGenerated->parameter);
+        if (quadCollection == NULL) {
+            return NULL;
+        }
+
+        asGenerated->fnNode.node.flags = (asGenerated->fnNode.node.flags & 0xFF) | (LAYER_TRANSPARENT_INTER << 8);
+
+        movtex_change_texture_format(asGenerated->parameter, &gfx);
+        gMovetexLastTextureId = -1;
+        for (s32 i = 0; i < numWaterBoxes; i++) {
+            s16 waterId = gEnvironmentRegions[i * 6 + 1];
+            s16 waterY = gEnvironmentRegions[i * 6 + 6];
+            Gfx *subList = movtex_gen_quads_id(waterId, waterY, quadCollection);
+            if (subList != NULL) {
+                gSPDisplayList(gfx++, VIRTUAL_TO_PHYSICAL(subList));
+            }
         }
         gSPDisplayList(gfx++, dl_waterbox_end);
         gSPEndDisplayList(gfx);
@@ -860,7 +910,7 @@ Gfx *geo_movtex_draw_nocolor(s32 callContext, struct GraphNode *node, UNUSED Mat
  */
 Gfx *geo_movtex_draw_colored(s32 callContext, struct GraphNode *node, UNUSED Mat4 mtx) {
     s32 i;
-    s16 *movtexVerts;
+    s16 *movtexVerts = NULL;
     struct GraphNodeGenerated *asGenerated;
     Gfx *gfx = NULL;
 
@@ -872,6 +922,7 @@ Gfx *geo_movtex_draw_colored(s32 callContext, struct GraphNode *node, UNUSED Mat
                 asGenerated->fnNode.node.flags =
                     (asGenerated->fnNode.node.flags & 0xFF) | (gMovtexColored[i].layer << 8);
                 movtexVerts = segmented_to_virtual(gMovtexColored[i].movtexVerts);
+                if (movtexVerts == NULL) { continue; }
                 update_moving_texture_offset(movtexVerts, MOVTEX_ATTR_COLORED_S);
                 gfx = movtex_gen_list(movtexVerts, &gMovtexColored[i], MOVTEX_LAYOUT_COLORED);
                 break;
@@ -952,7 +1003,7 @@ Gfx *geo_movtex_draw_colored_2_no_update(s32 callContext, struct GraphNode *node
  * Note that the final TTC only has one big treadmill though.
  */
 Gfx *geo_movtex_update_horizontal(s32 callContext, struct GraphNode *node, UNUSED Mat4 mtx) {
-    void *movtexVerts;
+    void *movtexVerts = NULL;
 
     if (callContext == GEO_CONTEXT_RENDER) {
         struct GraphNodeGenerated *asGenerated = (struct GraphNodeGenerated *) node;
@@ -971,7 +1022,9 @@ Gfx *geo_movtex_update_horizontal(s32 callContext, struct GraphNode *node, UNUSE
                 movtexVerts = segmented_to_virtual(ttc_movtex_tris_small_surface_treadmill);
                 break;
         }
-        update_moving_texture_offset(movtexVerts, MOVTEX_ATTR_COLORED_S);
+        if (movtexVerts != NULL) {
+            update_moving_texture_offset(movtexVerts, MOVTEX_ATTR_COLORED_S);
+        }
     }
     return NULL;
 }

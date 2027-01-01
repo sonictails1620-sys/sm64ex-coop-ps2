@@ -79,31 +79,38 @@ extern u8 gLastCompletedStarNum;
 extern s8 sUnusedGotGlobalCoinHiScore;
 extern u8 gGotFileCoinHiScore;
 extern u8 gCurrCourseStarFlags;
-extern u8 gSpecialTripleJump;
 extern s8 gLevelToCourseNumTable[];
 
 // game progress flags
-#define SAVE_FLAG_FILE_EXISTS            /* 0x000001 */ (1 << 0)
-#define SAVE_FLAG_HAVE_WING_CAP          /* 0x000002 */ (1 << 1)
-#define SAVE_FLAG_HAVE_METAL_CAP         /* 0x000004 */ (1 << 2)
-#define SAVE_FLAG_HAVE_VANISH_CAP        /* 0x000008 */ (1 << 3)
-#define SAVE_FLAG_HAVE_KEY_1             /* 0x000010 */ (1 << 4)
-#define SAVE_FLAG_HAVE_KEY_2             /* 0x000020 */ (1 << 5)
-#define SAVE_FLAG_UNLOCKED_BASEMENT_DOOR /* 0x000040 */ (1 << 6)
-#define SAVE_FLAG_UNLOCKED_UPSTAIRS_DOOR /* 0x000080 */ (1 << 7)
-#define SAVE_FLAG_DDD_MOVED_BACK         /* 0x000100 */ (1 << 8)
-#define SAVE_FLAG_MOAT_DRAINED           /* 0x000200 */ (1 << 9)
-#define SAVE_FLAG_UNLOCKED_PSS_DOOR      /* 0x000400 */ (1 << 10)
-#define SAVE_FLAG_UNLOCKED_WF_DOOR       /* 0x000800 */ (1 << 11)
-#define SAVE_FLAG_UNLOCKED_CCM_DOOR      /* 0x001000 */ (1 << 12)
-#define SAVE_FLAG_UNLOCKED_JRB_DOOR      /* 0x002000 */ (1 << 13)
-#define SAVE_FLAG_UNLOCKED_BITDW_DOOR    /* 0x004000 */ (1 << 14)
-#define SAVE_FLAG_UNLOCKED_BITFS_DOOR    /* 0x008000 */ (1 << 15)
-#define SAVE_FLAG_CAP_ON_GROUND          /* 0x010000 */ (1 << 16)
-#define SAVE_FLAG_CAP_ON_KLEPTO          /* 0x020000 */ (1 << 17)
-#define SAVE_FLAG_CAP_ON_UKIKI           /* 0x040000 */ (1 << 18)
-#define SAVE_FLAG_CAP_ON_MR_BLIZZARD     /* 0x080000 */ (1 << 19)
-#define SAVE_FLAG_UNLOCKED_50_STAR_DOOR  /* 0x100000 */ (1 << 20)
+#define SAVE_FLAG_FILE_EXISTS            /* 0x00000001 */ (1 << 0)
+#define SAVE_FLAG_HAVE_WING_CAP          /* 0x00000002 */ (1 << 1)
+#define SAVE_FLAG_HAVE_METAL_CAP         /* 0x00000004 */ (1 << 2)
+#define SAVE_FLAG_HAVE_VANISH_CAP        /* 0x00000008 */ (1 << 3)
+#define SAVE_FLAG_HAVE_KEY_1             /* 0x00000010 */ (1 << 4)
+#define SAVE_FLAG_HAVE_KEY_2             /* 0x00000020 */ (1 << 5)
+#define SAVE_FLAG_UNLOCKED_BASEMENT_DOOR /* 0x00000040 */ (1 << 6)
+#define SAVE_FLAG_UNLOCKED_UPSTAIRS_DOOR /* 0x00000080 */ (1 << 7)
+#define SAVE_FLAG_DDD_MOVED_BACK         /* 0x00000100 */ (1 << 8)
+#define SAVE_FLAG_MOAT_DRAINED           /* 0x00000200 */ (1 << 9)
+#define SAVE_FLAG_UNLOCKED_PSS_DOOR      /* 0x00000400 */ (1 << 10)
+#define SAVE_FLAG_UNLOCKED_WF_DOOR       /* 0x00000800 */ (1 << 11)
+#define SAVE_FLAG_UNLOCKED_CCM_DOOR      /* 0x00001000 */ (1 << 12)
+#define SAVE_FLAG_UNLOCKED_JRB_DOOR      /* 0x00002000 */ (1 << 13)
+#define SAVE_FLAG_UNLOCKED_BITDW_DOOR    /* 0x00004000 */ (1 << 14)
+#define SAVE_FLAG_UNLOCKED_BITFS_DOOR    /* 0x00008000 */ (1 << 15)
+#define SAVE_FLAG_CAP_ON_GROUND          /* 0x00010000 */ (1 << 16)
+#define SAVE_FLAG_CAP_ON_KLEPTO          /* 0x00020000 */ (1 << 17)
+#define SAVE_FLAG_CAP_ON_UKIKI           /* 0x00040000 */ (1 << 18)
+#define SAVE_FLAG_CAP_ON_MR_BLIZZARD     /* 0x00080000 */ (1 << 19)
+#define SAVE_FLAG_UNLOCKED_50_STAR_DOOR  /* 0x00100000 */ (1 << 20)
+#define SAVE_FLAG_COLLECTED_TOAD_STAR_1  /* 0x01000000 */ (1 << 24)
+#define SAVE_FLAG_COLLECTED_TOAD_STAR_2  /* 0x02000000 */ (1 << 25)
+#define SAVE_FLAG_COLLECTED_TOAD_STAR_3  /* 0x04000000 */ (1 << 26)
+#define SAVE_FLAG_COLLECTED_MIPS_STAR_1  /* 0x08000000 */ (1 << 27)
+#define SAVE_FLAG_COLLECTED_MIPS_STAR_2  /* 0x10000000 */ (1 << 28)
+
+#define SAVE_FLAG_TO_STAR_FLAG(cmd) (((cmd) >> 24) & 0x7F)
+#define STAR_FLAG_TO_SAVE_FLAG(cmd) ((cmd) << 24)
 
 // Variable for setting a warp checkpoint.
 
@@ -121,12 +128,14 @@ extern struct WarpCheckpoint gWarpCheckpoint;
 extern s8 gMainMenuDataModified;
 extern s8 gSaveFileModified;
 
-void save_file_do_save(s32 fileIndex);
+s8 get_level_course_num(s16 levelNum);
+void save_file_do_save(s32 fileIndex, s8 forceSave);
 void save_file_erase(s32 fileIndex);
+void save_file_erase_current_backup_save(void);
 BAD_RETURN(s32) save_file_copy(s32 srcFileIndex, s32 destFileIndex);
-void save_file_load_all(void);
-void save_file_reload(void);
-void save_file_collect_star_or_key(s16 coinScore, s16 starIndex);
+void save_file_load_all(u8 reload);
+void save_file_reload(u8 load_all);
+void save_file_collect_star_or_key(s16 coinScore, s16 starIndex, u8 fromNetwork);
 s32 save_file_exists(s32 fileIndex);
 u32 save_file_get_max_coin_score(s32 courseIndex);
 s32 save_file_get_course_star_count(s32 fileIndex, s32 courseIndex);
@@ -153,7 +162,8 @@ s32 check_warp_checkpoint(struct WarpNode *warpNode);
 enum EuLanguages {
     LANGUAGE_ENGLISH,
     LANGUAGE_FRENCH,
-    LANGUAGE_GERMAN
+    LANGUAGE_GERMAN,
+    LANGUAGE_MAX
 };
 
 void eu_set_language(u16 language);

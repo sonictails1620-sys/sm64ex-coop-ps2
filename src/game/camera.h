@@ -10,6 +10,8 @@
 
 #include "level_table.h"
 
+extern u8 gOverrideFreezeCamera;
+
 /**
  * @file camera.h
  * Constants, defines, and structs used by the camera system.
@@ -112,6 +114,10 @@
 #define CAMERA_MODE_8_DIRECTIONS      0x0E // AKA Parallel Camera, Bowser Courses & Rainbow Ride
 #define CAMERA_MODE_FREE_ROAM         0x10
 #define CAMERA_MODE_SPIRAL_STAIRS     0x11
+#ifdef BETTERCAMERA
+#define CAMERA_MODE_NEWCAM            0x12
+#endif
+#define CAMERA_MODE_ROM_HACK          0x13
 
 #define CAM_MOVE_RETURN_TO_MIDDLE       0x0001
 #define CAM_MOVE_ZOOMED_OUT             0x0002
@@ -560,6 +566,7 @@ struct Camera
     /// The y coordinate of the "center" of the area. Unlike areaCenX and areaCenZ, this is only used
     /// when paused. See zoom_out_if_paused_and_outside
     /*0x68*/ f32 areaCenY;
+    /*????*/ Mat4 mtx;
 };
 
 /**
@@ -654,6 +661,8 @@ struct LakituState
     /// Mario's action from the previous frame. Only used to determine if Mario just finished a dive.
     /*0xB8*/ u32 lastFrameAction;
     /*0xBC*/ s16 unused;
+
+    u32 skipCameraInterpolationTimestamp;
 };
 
 // bss order hack to not affect BSS order. if possible, remove me, but it will be hard to match otherwise
@@ -662,13 +671,14 @@ struct LakituState
 extern s16 sSelectionFlags;
 extern s16 sCameraSoundFlags;
 extern u16 sCButtonsPressed;
-extern struct PlayerCameraState gPlayerCameraState[2];
+extern struct PlayerCameraState gPlayerCameraState[MAX_PLAYERS];
 extern struct LakituState gLakituState;
 extern s16 gCameraMovementFlags;
 extern s32 gObjCutsceneDone;
 extern struct Camera *gCamera;
 #endif
 
+extern u8 gCameraUseCourseSpecificSettings;
 extern struct Object *gCutsceneFocus;
 extern struct Object *gSecondCameraFocus;
 extern u8 gRecentCutscene;
@@ -682,6 +692,7 @@ void move_mario_head_c_up(UNUSED struct Camera *c);
 void transition_next_state(UNUSED struct Camera *c, s16 frames);
 void set_camera_mode(struct Camera *c, s16 mode, s16 frames);
 void update_camera(struct Camera *c);
+void soft_reset_camera(struct Camera* c);
 void reset_camera(struct Camera *c);
 void init_camera(struct Camera *c);
 void select_mario_cam_mode(void);
@@ -769,5 +780,11 @@ void set_fov_shake_from_point_preset(u8 preset, f32 posX, f32 posY, f32 posZ);
 void obj_rotate_towards_point(struct Object *o, Vec3f point, s16 pitchOff, s16 yawOff, s16 pitchDiv, s16 yawDiv);
 
 Gfx *geo_camera_fov(s32 callContext, struct GraphNode *g, UNUSED void *context);
+
+s32 set_camera_mode_fixed(struct Camera* c, s16 x, s16 y, s16 z);
+
+void camera_set_use_course_specific_settings(u8 enable);
+void rom_hack_cam_set_collisions(u8 enable);
+void center_rom_hack_camera(void);
 
 #endif // CAMERA_H

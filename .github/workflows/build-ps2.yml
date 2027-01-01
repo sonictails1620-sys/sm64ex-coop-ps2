@@ -1,4 +1,4 @@
-name: Build sm64ex-coop PS2
+name: Build sm64ex-coop PS2 ISO
 
 on:
   push:
@@ -14,10 +14,12 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Install build dependencies
         run: |
-          apk add --no-cache python3 make git gcc musl-dev curl
+          apk add --no-cache python3 make git gcc musl-dev curl cdrkit
 
       - name: Prepare baserom
         env:
@@ -27,12 +29,20 @@ jobs:
             curl -L "$BASEROM_URL" -o baserom.us.z64
           fi
 
-      - name: Compile PS2 ELF
+      - name: Compile PS2 Binary
         run: |
           make TARGET_PS2=1 -j$(nproc)
 
-      - name: Upload PS2 ELF Artifact
+      - name: Build PS2 ISO (No ELF)
+        run: |
+          mkdir -p iso_root
+          cp build/us_ps2/sm64.us.f3dex2e.elf iso_root/SLUS_200.64
+          printf "BOOT2 = cdrom0:\\SLUS_200.64;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n" > iso_root/SYSTEM.CNF
+          mkisofs -l -o SM64EX_COOP.ISO iso_root/
+          rm -rf iso_root build/us_ps2/*.elf
+
+      - name: Upload PS2 ISO Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: sm64ex-coop-ps2
-          path: build/us_ps2/sm64.us.f3dex2e.elf
+          name: SM64EX_COOP_PS2_ISO
+          path: SM64EX_COOP.ISO

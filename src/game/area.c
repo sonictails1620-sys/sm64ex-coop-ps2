@@ -21,15 +21,20 @@
 #include "engine/geo_layout.h"
 #include "save_file.h"
 #include "level_table.h"
+#include "gfx_dimensions.h"
+#include "game/ingame_menu.h"
+#include "pc/network/network.h"
+#include "pc/lua/smlua_hooks.h"
 
-struct SpawnInfo gPlayerSpawnInfos[1];
-struct GraphNode *D_8033A160[0x100];
+struct SpawnInfo gPlayerSpawnInfos[MAX_PLAYERS];
+struct GraphNode *D_8033A160[MAX_LOADED_GRAPH_NODES];
 struct Area gAreaData[8];
 
 struct WarpTransition gWarpTransition;
 
 s16 gCurrCourseNum;
 s16 gCurrActNum;
+s16 gCurrActStarNum;
 s16 gCurrAreaIndex;
 s16 gSavedCourseNum;
 s16 gPauseScreenMode;
@@ -51,6 +56,15 @@ u8 gWarpTransBlue = 0;
 s16 gCurrSaveFileNum = 1;
 s16 gCurrLevelNum = LEVEL_MIN;
 
+u32 gSpawnedStarDefault[8] = { 0 };
+u8 gSpawnedStarDefaultCount = 0;
+u32 gSpawnedStarNLE[8] = { 0 };
+u8 gSpawnedStarNLECount = 0;
+u32 gSpawnedStarRed[8] = { 0 };
+u8 gSpawnedStarRedCount = 0;
+u32 gSpawnedStarHidden[8] = { 0 };
+u8 gSpawnedStarHiddenCount = 0;
+
 /*
  * The following two tables are used in get_mario_spawn_type() to determine spawn type
  * from warp behavior.
@@ -58,7 +72,6 @@ s16 gCurrLevelNum = LEVEL_MIN;
  * the spawn behavior executed, the index of that behavior is used with sSpawnTypeFromWarpBhv
 */
 
-// D_8032CE9C
 const BehaviorScript *sWarpBhvSpawnTable[] = {
     bhvDoorWarp,                bhvStar,                   bhvExitPodiumWarp,          bhvWarp,
     bhvWarpPipe,                bhvFadingWarp,             bhvInstantActiveWarp,       bhvAirborneWarp,
@@ -67,7 +80,6 @@ const BehaviorScript *sWarpBhvSpawnTable[] = {
     bhvAirborneStarCollectWarp, bhvAirborneDeathWarp,      bhvLaunchStarCollectWarp,   bhvLaunchDeathWarp,
 };
 
-// D_8032CEEC
 u8 sSpawnTypeFromWarpBhv[] = {
     MARIO_SPAWN_DOOR_WARP,             MARIO_SPAWN_UNKNOWN_02,           MARIO_SPAWN_UNKNOWN_03,            MARIO_SPAWN_UNKNOWN_03,
     MARIO_SPAWN_UNKNOWN_03,            MARIO_SPAWN_TELEPORT,             MARIO_SPAWN_INSTANT_ACTIVE,        MARIO_SPAWN_AIRBORNE,
@@ -106,16 +118,21 @@ void set_warp_transition_rgb(u8 red, u8 green, u8 blue) {
     gWarpTransBlue = blue;
 }
 
+static s32 scale_x_to_correct_aspect_center(s32 x) {
+    f32 aspect = GFX_DIMENSIONS_ASPECT_RATIO;
+    return x + (SCREEN_HEIGHT * aspect / 2) - (SCREEN_WIDTH / 2);
+}
+
 void print_intro_text(void) {
 #ifdef VERSION_EU
-    int language = eu_get_language();
+    s32 language = eu_get_language();
 #endif
     if ((gGlobalTimer & 0x1F) < 20) {
         if (gControllerBits == 0) {
 #ifdef VERSION_EU
             print_text_centered(SCREEN_WIDTH / 2, 20, gNoControllerMsg[language]);
 #else
-            print_text_centered(SCREEN_WIDTH / 2, 20, "NO CONTROLLER");
+            print_text_centered(scale_x_to_correct_aspect_center(SCREEN_WIDTH / 2), 20, "NO CONTROLLER");
 #endif
         } else {
 #ifdef VERSION_EU
@@ -129,10 +146,11 @@ void print_intro_text(void) {
 }
 
 u32 get_mario_spawn_type(struct Object *o) {
-    s32 i;
+    if (o == NULL) { return 0; }
+
     const BehaviorScript *behavior = virtual_to_segmented(0x13, o->behavior);
 
-    for (i = 0; i < 20; i++) {
+    for (s32 i = 0; i < 20; i++) {
         if (sWarpBhvSpawnTable[i] == behavior) {
             return sSpawnTypeFromWarpBhv[i];
         }
@@ -175,14 +193,20 @@ void load_obj_warp_nodes(void) {
 }
 
 void clear_areas(void) {
-    s32 i;
+    struct NetworkPlayer* np = gNetworkPlayerLocal;
+    if (np != NULL) {
+        np->currAreaSyncValid = false;
+        np->currLevelSyncValid = false;
+        network_send_level_area_inform();
+    }
 
     gCurrentArea = NULL;
     gWarpTransition.isActive = FALSE;
     gWarpTransition.pauseRendering = FALSE;
-    gMarioSpawnInfo->areaIndex = -1;
+    gPlayerSpawnInfos[0].areaIndex = -1;
+    gPlayerSpawnInfos[1].areaIndex = -1;
 
-    for (i = 0; i < 8; i++) {
+    for (s32 i = 0; i < 8; i++) {
         gAreaData[i].index = i;
         gAreaData[i].flags = 0;
         gAreaData[i].terrainType = 0;
@@ -202,19 +226,19 @@ void clear_areas(void) {
         gAreaData[i].dialog[1] = 255;
         gAreaData[i].musicParam = 0;
         gAreaData[i].musicParam2 = 0;
+        memset(gAreaData[i].cachedBehaviors, 0, sizeof(u8) * 256);
+        memset(gAreaData[i].cachedPositions, 0, sizeof(Vec3f) * 256);
     }
 }
 
 void clear_area_graph_nodes(void) {
-    s32 i;
-
     if (gCurrentArea != NULL) {
         geo_call_global_function_nodes(&gCurrentArea->unk04->node, GEO_CONTEXT_AREA_UNLOAD);
         gCurrentArea = NULL;
         gWarpTransition.isActive = FALSE;
     }
 
-    for (i = 0; i < 8; i++) {
+    for (s32 i = 0; i < 8; i++) {
         if (gAreaData[i].unk04 != NULL) {
             geo_call_global_function_nodes(&gAreaData[i].unk04->node, GEO_CONTEXT_AREA_INIT);
             gAreaData[i].unk04 = NULL;
@@ -225,6 +249,7 @@ void clear_area_graph_nodes(void) {
 void load_area(s32 index) {
     if (gCurrentArea == NULL && gAreaData[index].unk04 != NULL) {
         gCurrentArea = &gAreaData[index];
+        gCurrentArea->localAreaTimer = 0;
         gCurrAreaIndex = gCurrentArea->index;
 
         if (gCurrentArea->terrainData != NULL) {
@@ -242,6 +267,13 @@ void load_area(s32 index) {
 }
 
 void unload_area(void) {
+    struct NetworkPlayer* np = gNetworkPlayerLocal;
+    if (np != NULL) {
+        np->currAreaSyncValid = false;
+        network_send_level_area_inform();
+    }
+
+    sync_objects_clear();
     if (gCurrentArea != NULL) {
         unload_objects_from_area(0, gCurrentArea->index);
         geo_call_global_function_nodes(&gCurrentArea->unk04->node, GEO_CONTEXT_AREA_UNLOAD);
@@ -253,8 +285,12 @@ void unload_area(void) {
 }
 
 void load_mario_area(void) {
-    func_80320890();
+    stop_sounds_in_continuous_banks();
     load_area(gMarioSpawnInfo->areaIndex);
+
+    for (s32 i = 0; i < MAX_PLAYERS; i++) {
+        gMarioStates[i].spawnInfo->areaIndex = gCurrentArea->index;
+    }
 
     if (gCurrentArea->index == gMarioSpawnInfo->areaIndex) {
         gCurrentArea->flags |= 0x01;
@@ -274,18 +310,25 @@ void unload_mario_area(void) {
 }
 
 void change_area(s32 index) {
-    s32 areaFlags = gCurrentArea->flags;
+    s32 areaFlags = (gCurrentArea != NULL) ? gCurrentArea->flags : 0;
 
     if (gCurrAreaIndex != index) {
         unload_area();
         load_area(index);
 
-        gCurrentArea->flags = areaFlags;
-        gMarioObject->oActiveParticleFlags = 0;
+        if (gCurrentArea != NULL) {
+            gCurrentArea->flags = areaFlags;
+        }
+        for (s32 i = 0; i < MAX_PLAYERS; i++) {
+            gMarioStates[i].marioObj->oActiveParticleFlags = 0;
+        }
     }
 
     if (areaFlags & 0x01) {
-        gMarioObject->header.gfx.unk18 = index, gMarioSpawnInfo->areaIndex = index;
+        for (s32 i = 0; i < MAX_PLAYERS; i++) {
+            gMarioStates[i].marioObj->header.gfx.areaIndex = index;
+            gMarioStates[i].spawnInfo->areaIndex = index;
+        }
     }
 }
 
@@ -299,6 +342,10 @@ void area_update_objects(void) {
  * transition type, time in frames, and the RGB color that will fill the screen.
  */
 void play_transition(s16 transType, s16 time, u8 red, u8 green, u8 blue) {
+    bool returnValue = true;
+    smlua_call_event_hooks_int_params_ret_bool(HOOK_ON_SCREEN_TRANSITION, transType, &returnValue);
+    if (!returnValue) { return; }
+
     gWarpTransition.isActive = TRUE;
     gWarpTransition.type = transType;
     gWarpTransition.time = time;
@@ -362,6 +409,7 @@ void play_transition_after_delay(s16 transType, s16 time, u8 red, u8 green, u8 b
 }
 
 void render_game(void) {
+    dynos_update_gfx();
     if (gCurrentArea != NULL && !gWarpTransition.pauseRendering) {
         geo_process_root(gCurrentArea->unk04, D_8032CE74, D_8032CE78, gFBSetColor);
 
@@ -392,7 +440,7 @@ void render_game(void) {
         if (gWarpTransition.isActive) {
             if (gWarpTransDelay == 0) {
                 gWarpTransition.isActive = !render_screen_transition(0, gWarpTransition.type, gWarpTransition.time,
-                                                          &gWarpTransition.data);
+                                                                     &gWarpTransition.data);
                 if (!gWarpTransition.isActive) {
                     if (gWarpTransition.type & 1) {
                         gWarpTransition.pauseRendering = TRUE;
@@ -406,7 +454,7 @@ void render_game(void) {
         }
     } else {
         render_text_labels();
-        if (D_8032CE78 != 0) {
+        if (D_8032CE78 != NULL) {
             clear_viewport(D_8032CE78, gWarpTransFBSetColor);
         } else {
             clear_frame_buffer(gWarpTransFBSetColor);
@@ -414,5 +462,18 @@ void render_game(void) {
     }
 
     D_8032CE74 = NULL;
-    D_8032CE78 = 0;
+    D_8032CE78 = NULL;
+}
+
+void get_area_minimum_y(u8* hasMinY, f32* minY) {
+    if (!gCameraUseCourseSpecificSettings) { return; }
+    switch (gCurrCourseNum) {
+        case COURSE_WF:    *hasMinY = TRUE; *minY = 8; break;
+        case COURSE_CCM:   *hasMinY = TRUE; *minY = (gCurrAreaIndex == 2) ? -5856 : -5068; break;
+        case COURSE_PSS:   *hasMinY = TRUE; *minY = -4600; break;
+        case COURSE_BITDW: *hasMinY = TRUE; *minY = -3416; break;
+        case COURSE_TTM:   *hasMinY = (gCurrAreaIndex == 1) ? TRUE : FALSE; *minY = -6000; break;
+        case COURSE_RR:    *hasMinY = TRUE; *minY = -4790; break;
+        case COURSE_BITS:  *hasMinY = TRUE; *minY = -5065; break;
+    }
 }

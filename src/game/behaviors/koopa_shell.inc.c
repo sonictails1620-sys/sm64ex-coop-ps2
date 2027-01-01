@@ -16,10 +16,12 @@ void koopa_shell_spawn_water_drop(void) {
     UNUSED s32 unused;
     struct Object *drop;
     spawn_object(o, MODEL_WAVE_TRAIL, bhvObjectWaveTrail);
-    if (gMarioStates->forwardVel > 10.0f) {
+    if (gMarioStates[o->heldByPlayerIndex].forwardVel > 10.0f) {
         drop = spawn_object_with_scale(o, MODEL_WHITE_PARTICLE_SMALL, bhvWaterDroplet, 1.5f);
-        drop->oVelY = random_float() * 30.0f;
-        obj_translate_xz_random(drop, 110.0f);
+        if (drop != NULL) {
+            drop->oVelY = random_float() * 30.0f;
+            obj_translate_xz_random(drop, 110.0f);
+        }
     }
 }
 
@@ -48,25 +50,35 @@ void bhv_koopa_shell_flame_spawn(void) {
 
 void koopa_shell_spawn_sparkles(f32 a) {
     struct Object *sp1C = spawn_object(o, MODEL_NONE, bhvSparkleSpawn);
+    if (sp1C == NULL) { return; }
     sp1C->oPosY += a;
 }
 
 void bhv_koopa_shell_loop(void) {
+    if (!sync_object_is_initialized(o->oSyncID)) {
+        sync_object_init(o, 500.0f);
+    }
+
     struct Surface *sp34;
     obj_set_hitbox(o, &sKoopaShellHitbox);
     cur_obj_scale(1.0f);
+    struct MarioState* marioState = nearest_mario_state_to_object(o);
+    struct Object* player = NULL;
     switch (o->oAction) {
         case 0:
             cur_obj_update_floor_and_walls();
             cur_obj_if_hit_wall_bounce_away();
-            if (o->oInteractStatus & INT_STATUS_INTERACTED)
+            if (o->oInteractStatus & INT_STATUS_INTERACTED) {
                 o->oAction++;
+                o->heldByPlayerIndex = marioState->playerIndex;
+            }
             o->oFaceAngleYaw += 0x1000;
             cur_obj_move_standard(-20);
             koopa_shell_spawn_sparkles(10.0f);
             break;
         case 1:
-            obj_copy_pos(o, gMarioObject);
+            player = gMarioStates[o->heldByPlayerIndex].marioObj;
+            obj_copy_pos(o, player);
             sp34 = cur_obj_update_floor_height_and_get_floor();
             if (absf(find_water_level(o->oPosX, o->oPosZ) - o->oPosY) < 10.0f)
                 koopa_shell_spawn_water_drop();
@@ -77,8 +89,9 @@ void bhv_koopa_shell_loop(void) {
                     koopa_shell_spawn_sparkles(10.0f);
             } else
                 koopa_shell_spawn_sparkles(10.0f);
-            o->oFaceAngleYaw = gMarioObject->oMoveAngleYaw;
+            o->oFaceAngleYaw = player->oMoveAngleYaw;
             if (o->oInteractStatus & INT_STATUS_STOP_RIDING) {
+                o->heldByPlayerIndex = 0;
                 obj_mark_for_deletion(o);
                 spawn_mist_particles();
                 o->oAction = 0;

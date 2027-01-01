@@ -11,29 +11,85 @@ struct ObjectHitbox sEyerokHitbox = {
 };
 
 s8 D_80331BA4[] = { 0, 1, 3, 2, 1, 0 };
+static u8 eyerokBossImmediateUpdate = FALSE;
 
 static s32 eyerok_check_mario_relative_z(s32 arg0) {
-    if (gMarioObject->oPosZ - o->oHomeZ < arg0) {
+    struct Object* player = nearest_player_to_object(o);
+    if (player->oPosZ - o->oHomeZ < arg0) {
         return TRUE;
     } else {
         return FALSE;
     }
 }
 
-static void eyerok_spawn_hand(s16 side, s32 model, const BehaviorScript *behavior) {
+static struct Object* eyerok_spawn_hand(s16 side, s32 model, const BehaviorScript *behavior) {
     struct Object *hand;
 
     hand = spawn_object_relative_with_scale(side, -500 * side, 0, 300, 1.5f, o, model, behavior);
     if (hand != NULL) {
         hand->oFaceAngleYaw -= 0x4000 * side;
     }
+
+    return hand;
+}
+
+void bhv_eyerok_boss_override_ownership(u8* shouldOverride, u8* shouldOwn) {
+    *shouldOverride = TRUE;
+    *shouldOwn = (get_network_player_smallest_global() == gNetworkPlayerLocal);
+}
+
+u8 bhv_eyerok_boss_ignore_if_true(void) {
+    return sync_object_is_owned_locally(o->oSyncID);
+}
+
+void bhv_eyerok_boss_init(void) {
+    struct Object* hands[2];
+    hands[0] = eyerok_spawn_hand(-1, MODEL_EYEROK_LEFT_HAND, bhvEyerokHand);
+    hands[1] = eyerok_spawn_hand(1, MODEL_EYEROK_RIGHT_HAND, bhvEyerokHand);
+
+    struct SyncObject* so = sync_object_init(o, 4000.0f);
+    if (!so) { return; }
+    so->override_ownership = bhv_eyerok_boss_override_ownership;
+    so->ignore_if_true = bhv_eyerok_boss_ignore_if_true;
+    so->minUpdateRate = 1.0f;
+    so->maxUpdateRate = 1.0f;
+    so->syncDeathEvent = FALSE;
+    sync_object_init_field(o, &o->oEyerokBossNumHands);
+    sync_object_init_field(o, &o->oEyerokBossUnkFC);
+    sync_object_init_field(o, &o->oEyerokBossActiveHand);
+    sync_object_init_field(o, &o->oEyerokBossUnk104);
+    sync_object_init_field(o, &o->oEyerokBossUnk108);
+    sync_object_init_field(o, &o->oEyerokBossUnk10C);
+    sync_object_init_field(o, &o->oEyerokBossUnk110);
+    sync_object_init_field(o, &o->oEyerokBossUnk1AC);
+    for (s32 i = 0; i < 2; i++) {
+        sync_object_init_field(o, &hands[i]->oPosX);
+        sync_object_init_field(o, &hands[i]->oPosY);
+        sync_object_init_field(o, &hands[i]->oPosZ);
+        sync_object_init_field(o, &hands[i]->oVelX);
+        sync_object_init_field(o, &hands[i]->oVelY);
+        sync_object_init_field(o, &hands[i]->oVelZ);
+        sync_object_init_field(o, &hands[i]->oForwardVel);
+        sync_object_init_field(o, &hands[i]->oAction);
+        sync_object_init_field(o, &hands[i]->oPrevAction);
+        sync_object_init_field(o, &hands[i]->oTimer);
+        sync_object_init_field(o, &hands[i]->oHealth);
+        sync_object_init_field(o, &hands[i]->oEyerokHandWakeUpTimer);
+        sync_object_init_field(o, &hands[i]->oEyerokReceivedAttack);
+        sync_object_init_field(o, &hands[i]->oEyerokHandUnkFC);
+        sync_object_init_field(o, &hands[i]->oEyerokHandUnk100);
+        sync_object_init_field(o, &hands[i]->oFaceAngleYaw);
+        sync_object_init_field(o, &hands[i]->oMoveAngleYaw);
+        sync_object_init_field(o, &hands[i]->oGravity);
+        sync_object_init_field(o, &hands[i]->oAnimState);
+    }
 }
 
 static void eyerok_boss_act_sleep(void) {
+    struct Object* player = nearest_player_to_object(o);
+    s32 distanceToPlayer = dist_between_objects(o, player);
     if (o->oTimer == 0) {
-        eyerok_spawn_hand(-1, MODEL_EYEROK_LEFT_HAND, bhvEyerokHand);
-        eyerok_spawn_hand(1, MODEL_EYEROK_RIGHT_HAND, bhvEyerokHand);
-    } else if (o->oDistanceToMario < 500.0f) {
+    } else if (distanceToPlayer < 500.0f) {
         cur_obj_play_sound_2(SOUND_OBJ_EYEROK_EXPLODE);
         o->oAction = EYEROK_BOSS_ACT_WAKE_UP;
     }
@@ -43,11 +99,11 @@ static void eyerok_boss_act_wake_up(void) {
     if (o->oEyerokBossNumHands == 2) {
         if (o->oTimer > 5) {
             if (o->oSubAction == 0) {
-                func_8031FFB4(SEQ_PLAYER_LEVEL, 60, 40);
+                seq_player_lower_volume(SEQ_PLAYER_LEVEL, 60, 40);
                 o->oSubAction += 1;
             }
 
-            if (o->oEyerokBossUnk110 == 0.0f && mario_ready_to_speak() != 0) {
+            if (o->oEyerokBossUnk110 == 0.0f && mario_ready_to_speak(&gMarioStates[0]) != 0) {
                 o->oAction = EYEROK_BOSS_ACT_SHOW_INTRO_TEXT;
             } else if (o->oTimer > 150) {
                 if (approach_f32_ptr(&o->oEyerokBossUnk110, 0.0f, 10.0f)) {
@@ -62,15 +118,23 @@ static void eyerok_boss_act_wake_up(void) {
     }
 }
 
+u8 eyerok_boss_act_show_intro_text_continue_dialog(void) { return o->oAction == EYEROK_BOSS_ACT_SHOW_INTRO_TEXT; }
+
 static void eyerok_boss_act_show_intro_text(void) {
-    if (cur_obj_update_dialog_with_cutscene(2, 0, CUTSCENE_DIALOG, DIALOG_117)) {
+    // todo: get dialog working again
+    /*struct MarioState* marioState = nearest_mario_state_to_object(o);
+    if (should_start_or_continue_dialog(marioState, o) && cur_obj_update_dialog_with_cutscene(&gMarioStates[0], 2, 0, CUTSCENE_DIALOG, gBehaviorValues.dialogs.EyerokIntroDialog, eyerok_boss_act_show_intro_text_continue_dialog)) {
         o->oAction = EYEROK_BOSS_ACT_FIGHT;
-    }
+        network_send_object_reliability(o, TRUE);
+    }*/
+    o->oAction = EYEROK_BOSS_ACT_FIGHT;
 }
 
 static void eyerok_boss_act_fight(void) {
     if (o->oEyerokBossNumHands == 0) {
-        o->oAction = EYEROK_BOSS_ACT_DIE;
+        if (sync_object_is_owned_locally(o->oSyncID)) {
+            o->oAction = EYEROK_BOSS_ACT_DIE;
+        }
     } else if (o->oEyerokBossUnk1AC == 0 && o->oEyerokBossActiveHand == 0) {
         if (o->oEyerokBossUnk104 != 0) {
             if (approach_f32_ptr(&o->oEyerokBossUnk110, 1.0f, 0.02f)) {
@@ -106,7 +170,8 @@ static void eyerok_boss_act_fight(void) {
                     o->oEyerokBossUnk108 = 1.0f;
                 }
 
-                o->oEyerokBossUnk10C = gMarioObject->oPosZ;
+                struct Object* player = nearest_player_to_object(o);
+                o->oEyerokBossUnk10C = player->oPosZ;
                 clamp_f32(&o->oEyerokBossUnk10C, o->oPosZ + 400.0f, o->oPosZ + 1600.0f);
             } else if ((o->oEyerokBossActiveHand = o->oEyerokBossUnkFC & 0x1) == 0) {
                 o->oEyerokBossActiveHand = -1;
@@ -115,20 +180,37 @@ static void eyerok_boss_act_fight(void) {
     }
 }
 
+u8 eyerok_boss_act_die_continue_dialog(void) { return o->oAction == EYEROK_BOSS_ACT_DIE; }
+
 static void eyerok_boss_act_die(void) {
+    // todo: get dialog working again
+    /*struct MarioState* marioState = nearest_mario_state_to_object(o);
     if (o->oTimer == 60) {
-        if (cur_obj_update_dialog_with_cutscene(2, 0, CUTSCENE_DIALOG, DIALOG_118)) {
-            spawn_default_star(0.0f, -900.0f, -3700.0f);
+        if (should_start_or_continue_dialog(marioState, o) && cur_obj_update_dialog_with_cutscene(&gMarioStates[0], 2, 0, CUTSCENE_DIALOG, gBehaviorValues.dialogs.EyerokDefeatedDialog, eyerok_boss_act_die_continue_dialog)) {
+            f32* starPos = gLevelValues.starPositions.EyerockStarPos;
+            spawn_default_star(starPos[0], starPos[1], starPos[2]);
         } else {
             o->oTimer -= 1;
         }
     } else if (o->oTimer > 120) {
         stop_background_music(SEQUENCE_ARGS(4, SEQ_EVENT_BOSS));
         obj_mark_for_deletion(o);
+    }*/
+    stop_background_music(SEQUENCE_ARGS(4, SEQ_EVENT_BOSS));
+    if (sync_object_is_owned_locally(o->oSyncID)) {
+        f32* starPos = gLevelValues.starPositions.EyerockStarPos;
+        spawn_default_star(starPos[0], starPos[1], starPos[2]);
+        network_send_object_reliability(o, TRUE);
     }
+    o->oAction = EYEROK_BOSS_ACT_DEAD;
 }
 
 void bhv_eyerok_boss_loop(void) {
+    if (o->oAction == EYEROK_BOSS_ACT_DEAD) {
+        return;
+    }
+
+    s16 oldAction = o->oAction;
     switch (o->oAction) {
         case EYEROK_BOSS_ACT_SLEEP:
             eyerok_boss_act_sleep();
@@ -144,15 +226,30 @@ void bhv_eyerok_boss_loop(void) {
             break;
         case EYEROK_BOSS_ACT_DIE:
             eyerok_boss_act_die();
-            break;
+            return;
+    }
+
+    if (o->oAction != oldAction) {
+        if (sync_object_is_owned_locally(o->parentObj->oSyncID)) {
+            eyerokBossImmediateUpdate = TRUE;
+        } else {
+            o->oAction = EYEROK_BOSS_ACT_PAUSE;
+        }
+    }
+
+    if (eyerokBossImmediateUpdate && sync_object_is_owned_locally(o->oSyncID)) {
+        eyerokBossImmediateUpdate = FALSE;
+        network_send_object(o);
     }
 }
 
 static s32 eyerok_hand_check_attacked(void) {
-    if (o->oEyerokReceivedAttack != 0 && abs_angle_diff(o->oAngleToMario, o->oFaceAngleYaw) < 0x3000) {
+    struct Object* player = nearest_player_to_object(o);
+    s32 angleToPlayer = obj_angle_to_object(o, player);
+    if (o->oEyerokReceivedAttack != 0 && abs_angle_diff(angleToPlayer, o->oFaceAngleYaw) < 0x3000) {
         cur_obj_play_sound_2(SOUND_OBJ2_EYEROK_SOUND_SHORT);
 
-        if (--o->oHealth >= 2) {
+        if (--o->oHealth >= 2 || !sync_object_is_owned_locally(o->parentObj->oSyncID)) {
             o->oAction = EYEROK_HAND_ACT_ATTACKED;
             o->oVelY = 30.0f;
         } else {
@@ -206,6 +303,8 @@ static void eyerok_hand_act_sleep(void) {
 }
 
 static void eyerok_hand_act_idle(void) {
+    struct Object* player = nearest_player_to_object(o);
+    s32 angleToPlayer = obj_angle_to_object(o, player);
     cur_obj_init_animation_with_sound(2);
 
     if (o->parentObj->oAction == EYEROK_BOSS_ACT_FIGHT) {
@@ -218,17 +317,17 @@ static void eyerok_hand_act_idle(void) {
             if (o->parentObj->oEyerokBossActiveHand == o->oBehParams2ndByte) {
                 if (eyerok_check_mario_relative_z(400) != 0 || random_u16() % 2 != 0) {
                     o->oAction = EYEROK_HAND_ACT_TARGET_MARIO;
-                    o->oMoveAngleYaw = o->oAngleToMario;
+                    o->oMoveAngleYaw = angleToPlayer;
                     o->oGravity = 0.0f;
                 } else {
                     o->oAction = EYEROK_HAND_ACT_FIST_PUSH;
-                    if (o->parentObj->oPosX - gMarioObject->oPosX < 0.0f) {
+                    if (o->parentObj->oPosX - player->oPosX < 0.0f) {
                         o->oMoveAngleYaw = -0x800;
                     } else {
                         o->oMoveAngleYaw = 0x800;
                     }
 
-                    o->oMoveAngleYaw += o->oAngleToMario;
+                    o->oMoveAngleYaw += angleToPlayer;
                     o->oGravity = -4.0f;
                 }
             } else {
@@ -241,8 +340,8 @@ static void eyerok_hand_act_idle(void) {
 }
 
 static void eyerok_hand_act_open(void) {
-    s16 sp1E;
-
+    struct Object* player = nearest_player_to_object(o);
+    s32 angleToPlayer = obj_angle_to_object(o, player);
     o->parentObj->oEyerokBossUnk1AC = o->oBehParams2ndByte;
 
     if (cur_obj_init_anim_and_check_if_end(4)) {
@@ -253,11 +352,10 @@ static void eyerok_hand_act_open(void) {
         o->collisionData = segmented_to_virtual(ssl_seg7_collision_070282F8);
 
         if (o->parentObj->oEyerokBossNumHands != 2) {
-            sp1E = o->oAngleToMario;
+            s16 sp1E = angleToPlayer;
             clamp_s16(&sp1E, -0x3000, 0x3000);
             o->oMoveAngleYaw = sp1E;
             o->oForwardVel = 50.0f;
-            ;
         } else {
             o->oMoveAngleYaw = 0;
         }
@@ -265,6 +363,8 @@ static void eyerok_hand_act_open(void) {
 }
 
 static void eyerok_hand_act_show_eye(void) {
+    struct Object* player = nearest_player_to_object(o);
+    s32 angleToPlayer = obj_angle_to_object(o, player);
     UNUSED s16 val06;
 
     cur_obj_init_animation_with_sound(5);
@@ -275,7 +375,7 @@ static void eyerok_hand_act_show_eye(void) {
             if (o->oAnimState < 3) {
                 o->oAnimState += 1;
             } else if (cur_obj_check_if_near_animation_end()) {
-                val06 = (s16)(o->oAngleToMario - o->oFaceAngleYaw) * o->oBehParams2ndByte;
+                val06 = (s16)(angleToPlayer - o->oFaceAngleYaw) * o->oBehParams2ndByte;
                 o->oAction = EYEROK_HAND_ACT_CLOSE;
             }
         } else {
@@ -292,7 +392,7 @@ static void eyerok_hand_act_show_eye(void) {
             if (o->parentObj->oEyerokBossNumHands != 2) {
                 obj_face_yaw_approach(o->oMoveAngleYaw, 0x800);
                 if (o->oTimer > 10
-                    && (o->oPosZ - gMarioObject->oPosZ > 0.0f || (o->oMoveFlags & OBJ_MOVE_HIT_EDGE))) {
+                    && (o->oPosZ - player->oPosZ > 0.0f || (o->oMoveFlags & OBJ_MOVE_HIT_EDGE))) {
                     o->parentObj->oEyerokBossActiveHand = 0;
                     o->oForwardVel = 0.0f;
                 }
@@ -339,11 +439,23 @@ static void eyerok_hand_act_become_active(void) {
     }
 }
 
+static void eyerok_hand_act_die_event(void) {
+    if (o->oEyerokHandDead) { return; }
+    o->oEyerokHandDead = TRUE;
+
+    s16 activeFlags = o->activeFlags;
+    obj_explode_and_spawn_coins(150.0f, 1);
+    o->activeFlags = activeFlags;
+    cur_obj_disable();
+
+    create_sound_spawner(SOUND_OBJ2_EYEROK_SOUND_LONG);
+}
+
 static void eyerok_hand_act_die(void) {
     if (cur_obj_init_anim_and_check_if_end(1)) {
         o->parentObj->oEyerokBossUnk1AC = 0;
-        obj_explode_and_spawn_coins(150.0f, 1);
-        create_sound_spawner(SOUND_OBJ2_EYEROK_SOUND_LONG);
+        eyerok_hand_act_die_event();
+        o->oAction = EYEROK_HAND_ACT_DEAD;
     }
 
     if (o->oMoveFlags & OBJ_MOVE_MASK_ON_GROUND) {
@@ -376,7 +488,9 @@ static void eyerok_hand_act_retreat(void) {
 }
 
 static void eyerok_hand_act_target_mario(void) {
-    if (eyerok_check_mario_relative_z(400) != 0 || o->oPosZ - gMarioObject->oPosZ > 0.0f
+    struct Object* player = nearest_player_to_object(o);
+    s32 angleToPlayer = obj_angle_to_object(o, player);
+    if (eyerok_check_mario_relative_z(400) != 0 || o->oPosZ - player->oPosZ > 0.0f
         || o->oPosZ - o->parentObj->oPosZ > 1700.0f || absf(o->oPosX - o->parentObj->oPosX) > 900.0f
         || (o->oMoveFlags & OBJ_MOVE_HIT_WALL)) {
         o->oForwardVel = 0.0f;
@@ -386,11 +500,14 @@ static void eyerok_hand_act_target_mario(void) {
     } else {
         obj_forward_vel_approach(50.0f, 5.0f);
         approach_f32_ptr(&o->oPosY, o->oHomeY + 300.0f, 20.0f);
-        cur_obj_rotate_yaw_toward(o->oAngleToMario, 4000);
+        cur_obj_rotate_yaw_toward(angleToPlayer, 4000);
     }
 }
 
 static void eyerok_hand_act_smash(void) {
+    struct Object* player = nearest_player_to_object(o);
+    s32 distanceToPlayer = dist_between_objects(o, player);
+    s32 angleToPlayer = obj_angle_to_object(o, player);
     s16 sp1E;
 
     if (o->oTimer > 20) {
@@ -399,10 +516,10 @@ static void eyerok_hand_act_smash(void) {
                 eyerok_hand_pound_ground();
                 o->oGravity = -4.0f;
             } else {
-                sp1E = abs_angle_diff(o->oFaceAngleYaw, o->oAngleToMario);
-                if (o->oDistanceToMario < 300.0f && sp1E > 0x2000 && sp1E < 0x6000) {
+                sp1E = abs_angle_diff(o->oFaceAngleYaw, angleToPlayer);
+                if (distanceToPlayer < 300.0f && sp1E > 0x2000 && sp1E < 0x6000) {
                     o->oAction = EYEROK_HAND_ACT_FIST_SWEEP;
-                    if ((s16)(o->oFaceAngleYaw - o->oAngleToMario) < 0) {
+                    if ((s16)(o->oFaceAngleYaw - angleToPlayer) < 0) {
                         o->oMoveAngleYaw = 0x4000;
                     } else {
                         o->oMoveAngleYaw = -0x4000;
@@ -418,11 +535,12 @@ static void eyerok_hand_act_smash(void) {
 }
 
 static void eyerok_hand_act_fist_push(void) {
-    if (o->oTimer > 5 && (o->oPosZ - gMarioObject->oPosZ > 0.0f || (o->oMoveFlags & OBJ_MOVE_HIT_EDGE))) {
+    struct Object* player = nearest_player_to_object(o);
+    if (o->oTimer > 5 && (o->oPosZ - player->oPosZ > 0.0f || (o->oMoveFlags & OBJ_MOVE_HIT_EDGE))) {
         o->oAction = EYEROK_HAND_ACT_FIST_SWEEP;
         o->oForwardVel = 0.0f;
 
-        if (o->oPosX - gMarioObject->oPosX < 0.0f) {
+        if (o->oPosX - player->oPosX < 0.0f) {
             o->oMoveAngleYaw = 0x4000;
         } else {
             o->oMoveAngleYaw = -0x4000;
@@ -488,6 +606,12 @@ static void eyerok_hand_act_double_pound(void) {
 }
 
 void bhv_eyerok_hand_loop(void) {
+    if (o->oAction == EYEROK_HAND_ACT_DEAD) {
+        eyerok_hand_act_die_event();
+        return;
+    }
+
+    s16 oldAction = o->oAction;
     o->header.gfx.scale[0] = 1.5f;
 
     if (o->oAction == EYEROK_HAND_ACT_SLEEP) {
@@ -541,6 +665,8 @@ void bhv_eyerok_hand_loop(void) {
             case EYEROK_HAND_ACT_DIE:
                 eyerok_hand_act_die();
                 break;
+            case EYEROK_HAND_ACT_PAUSE:
+                break;
         }
 
         o->oEyerokReceivedAttack = obj_check_attacks(&sEyerokHitbox, o->oAction);
@@ -549,4 +675,12 @@ void bhv_eyerok_hand_loop(void) {
 
     load_object_collision_model();
     o->header.gfx.scale[0] = 1.5f * o->oBehParams2ndByte;
+
+    if (o->oAction != oldAction) {
+        if (sync_object_is_owned_locally(o->parentObj->oSyncID)) {
+            eyerokBossImmediateUpdate = TRUE;
+        } else {
+            o->oAction = EYEROK_HAND_ACT_PAUSE;
+        }
+    }
 }

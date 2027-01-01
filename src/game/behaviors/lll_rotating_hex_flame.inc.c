@@ -20,18 +20,19 @@ void fire_bar_spawn_flames(s16 a0) {
     sp20 = (o->oBehParams2ndByte == 0) ? 4 : 3;
     for (i = 0; i < sp20; i++) {
         sp2C = spawn_object(o, MODEL_RED_FLAME, bhvLllRotatingHexFlame);
-        sp2C->oLllRotatingHexFlameUnkF4 += sp1C;
-        sp2C->oLllRotatingHexFlameUnkF8 = o->oPosY - 200.0f;
-        sp2C->oLllRotatingHexFlameUnkFC += sp18;
-        obj_scale_xyz(sp2C, 6.0f, 6.0f, 6.0f);
+        if (sp2C != NULL) {
+            sp2C->oLllRotatingHexFlameUnkF4 += sp1C;
+            sp2C->oLllRotatingHexFlameUnkF8 = o->oPosY - 200.0f;
+            sp2C->oLllRotatingHexFlameUnkFC += sp18;
+            obj_scale_xyz(sp2C, 6.0f, 6.0f, 6.0f);
+        }
         sp1C += sins(a0) * 150.0f;
         sp18 += coss(a0) * 150.0f;
     }
 }
 
 void fire_bar_act_0(void) {
-    if (o->oDistanceToMario < 3000.0f)
-        o->oAction = 1;
+     o->oAction = 1;
 }
 
 void fire_bar_act_1(void) {
@@ -45,8 +46,6 @@ void fire_bar_act_1(void) {
 void fire_bar_act_2(void) {
     o->oAngleVelYaw = -0x100;
     o->oMoveAngleYaw += o->oAngleVelYaw;
-    if (o->oDistanceToMario > 3200.0f)
-        o->oAction = 3;
 }
 
 void fire_bar_act_3(void) {
@@ -57,6 +56,10 @@ void (*sRotatingCwFireBarsActions[])(void) = { fire_bar_act_0, fire_bar_act_1,
                                                fire_bar_act_2, fire_bar_act_3 };
 
 void bhv_lll_rotating_block_fire_bars_loop(void) {
+    if (!sync_object_is_initialized(o->oSyncID)) {
+        sync_object_init(o, 4000.0f);
+        sync_object_init_field(o, &o->oAngleVelYaw);
+    }
     cur_obj_call_action_function(sRotatingCwFireBarsActions);
     if (o->oBehParams2ndByte == 0)
         load_object_collision_model();

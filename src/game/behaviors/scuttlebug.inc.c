@@ -24,8 +24,22 @@ s32 update_angle_from_move_flags(s32 *angle) {
 }
 
 void bhv_scuttlebug_loop(void) {
-    UNUSED s32 unused;
-    f32 sp18;
+    if (!sync_object_is_initialized(o->oSyncID)) {
+        struct SyncObject *so = sync_object_init(o, 4000.0f);
+        if (so) {
+            sync_object_init_field(o, &o->oFlags);
+            sync_object_init_field(o, &o->oForwardVel);
+            sync_object_init_field(o, &o->oHomeX);
+            sync_object_init_field(o, &o->oHomeY);
+            sync_object_init_field(o, &o->oHomeZ);
+            sync_object_init_field(o, &o->oInteractStatus);
+            sync_object_init_field(o, &o->oScuttlebugUnkF4);
+        }
+    }
+
+    struct Object *player = nearest_player_to_object(o);
+    s32 angleToPlayer = obj_angle_to_object(o, player);
+
     cur_obj_update_floor_and_walls();
     if (o->oSubAction != 0
         && cur_obj_set_hitbox_and_die_if_attacked(&sScuttlebugHitbox, SOUND_OBJ_DYING_ENEMY1,
@@ -46,13 +60,13 @@ void bhv_scuttlebug_loop(void) {
             break;
         case 1:
             o->oForwardVel = 5.0f;
-            if (cur_obj_lateral_dist_from_mario_to_home() > 1000.0f)
-                o->oAngleToMario = cur_obj_angle_to_home();
-            else {
+            if (cur_obj_lateral_dist_from_obj_to_home(player) > 1000.0f) {
+                angleToPlayer = cur_obj_angle_to_home();
+            } else {
                 if (o->oScuttlebugUnkF8 == 0) {
                     o->oScuttlebugUnkFC = 0;
-                    o->oAngleToMario = obj_angle_to_object(o, gMarioObject);
-                    if (abs_angle_diff(o->oAngleToMario, o->oMoveAngleYaw) < 0x800) {
+                    angleToPlayer = obj_angle_to_object(o, player);
+                    if (abs_angle_diff(angleToPlayer, o->oMoveAngleYaw) < 0x800) {
                         o->oScuttlebugUnkF8 = 1;
                         o->oVelY = 20.0f;
                         cur_obj_play_sound_2(SOUND_OBJ2_SCUTTLEBUG_ALERT);
@@ -64,17 +78,17 @@ void bhv_scuttlebug_loop(void) {
                         o->oScuttlebugUnkF8 = 0;
                 }
             }
-            if (update_angle_from_move_flags(&o->oAngleToMario))
+            if (update_angle_from_move_flags(&angleToPlayer))
                 o->oSubAction = 2;
-            cur_obj_rotate_yaw_toward(o->oAngleToMario, 0x200);
+            cur_obj_rotate_yaw_toward(angleToPlayer, 0x200);
             break;
         case 2:
             o->oForwardVel = 5.0f;
-            if ((s16) o->oMoveAngleYaw == (s16) o->oAngleToMario)
+            if ((s16) o->oMoveAngleYaw == (s16)angleToPlayer)
                 o->oSubAction = 1;
             if (o->oPosY - o->oHomeY < -200.0f)
                 obj_mark_for_deletion(o);
-            cur_obj_rotate_yaw_toward(o->oAngleToMario, 0x400);
+            cur_obj_rotate_yaw_toward(angleToPlayer, 0x400);
             break;
         case 3:
             o->oFlags &= ~8;
@@ -100,36 +114,66 @@ void bhv_scuttlebug_loop(void) {
                 o->oSubAction = 0;
             break;
     }
-    if (o->oForwardVel < 10.0f)
+    f32 sp18;
+    if (o->oForwardVel < 10.0f) {
         sp18 = 1.0f;
-    else
+    } else {
         sp18 = 3.0f;
+    }
     cur_obj_init_animation_with_accel_and_sound(0, sp18);
-    if (o->oMoveFlags & OBJ_MOVE_MASK_ON_GROUND)
+    if (o->oMoveFlags & OBJ_MOVE_MASK_ON_GROUND) {
         set_obj_anim_with_accel_and_sound(1, 23, SOUND_OBJ2_SCUTTLEBUG_WALK);
+    }
     if (o->parentObj != o) {
         if (obj_is_hidden(o))
             obj_mark_for_deletion(o);
-        if (o->activeFlags == ACTIVE_FLAG_DEACTIVATED)
+        if (o->activeFlags == ACTIVE_FLAG_DEACTIVATED) {
             o->parentObj->oScuttlebugSpawnerUnk88 = 1;
+            network_send_object(o->parentObj);
+        }
     }
     cur_obj_move_standard(-50);
 }
 
 void bhv_scuttlebug_spawn_loop(void) {
-    struct Object *scuttlebug;
+    if (!sync_object_is_initialized(o->oSyncID)) {
+        struct SyncObject *so = sync_object_init(o, SYNC_DISTANCE_ONLY_EVENTS);
+        if (so) {
+            sync_object_init_field(o, &o->oAction);
+            sync_object_init_field(o, &o->oTimer);
+            sync_object_init_field(o, &o->oScuttlebugSpawnerUnkF4);
+            sync_object_init_field(o, &o->oScuttlebugSpawnerUnk88);
+        }
+    }
+
+    struct MarioState* marioState = nearest_mario_state_to_object(o);
+    if (marioState->playerIndex != 0) { return; }
+
+    struct Object* player = marioState->marioObj;
+    s32 distanceToPlayer = dist_between_objects(o, player);
+
     if (o->oAction == 0) {
-        if (o->oTimer > 30 && 500.0f < o->oDistanceToMario && o->oDistanceToMario < 1500.0f) {
+        if (o->oTimer > 30 && 500.0f < distanceToPlayer && distanceToPlayer < 1500.0f) {
             cur_obj_play_sound_2(SOUND_OBJ2_SCUTTLEBUG_ALERT);
-            scuttlebug = spawn_object(o, MODEL_SCUTTLEBUG, bhvScuttlebug);
-            scuttlebug->oScuttlebugUnkF4 = o->oScuttlebugSpawnerUnkF4;
-            scuttlebug->oForwardVel = 30.0f;
-            scuttlebug->oVelY = 80.0f;
+            struct Object *scuttlebug = spawn_object(o, MODEL_SCUTTLEBUG, bhvScuttlebug);
+            if (scuttlebug != NULL) {
+                scuttlebug->oScuttlebugUnkF4 = o->oScuttlebugSpawnerUnkF4;
+                scuttlebug->oForwardVel = 30.0f;
+                scuttlebug->oVelY = 80.0f;
+
+                sync_object_set_id(scuttlebug);
+                struct Object *spawn_objects[] = { scuttlebug };
+                u32 models[] = { MODEL_SCUTTLEBUG };
+                network_send_spawn_objects(spawn_objects, models, 1);
+            }
+
             o->oAction++;
             o->oScuttlebugUnkF4 = 1;
+            network_send_object(o);
         }
     } else if (o->oScuttlebugSpawnerUnk88 != 0) {
         o->oScuttlebugSpawnerUnk88 = 0;
         o->oAction = 0;
+        network_send_object(o);
     }
 }

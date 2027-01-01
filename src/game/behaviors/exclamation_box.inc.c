@@ -12,12 +12,12 @@ struct ObjectHitbox sExclamationBoxHitbox = {
     /* hurtboxHeight: */ 30,
 };
 
+// hack: if any other sync objects get added here we have to check for them (search for hack in this file)
 struct Struct802C0DF0 sExclamationBoxContents[] = { { 0, 0, 0, MODEL_MARIOS_WING_CAP, bhvWingCap },
                                                     { 1, 0, 0, MODEL_MARIOS_METAL_CAP, bhvMetalCap },
                                                     { 2, 0, 0, MODEL_MARIOS_CAP, bhvVanishCap },
                                                     { 3, 0, 0, MODEL_KOOPA_SHELL, bhvKoopaShell },
-                                                    { 4, 0, 0, MODEL_YELLOW_COIN,
-                                                      bhvSingleCoinGetsSpawned },
+                                                    { 4, 0, 0, MODEL_YELLOW_COIN, bhvSingleCoinGetsSpawned },
                                                     { 5, 0, 0, MODEL_NONE, bhvThreeCoinsSpawn },
                                                     { 6, 0, 0, MODEL_NONE, bhvTenCoinsSpawn },
                                                     { 7, 0, 0, MODEL_1UP, bhv1upWalking },
@@ -36,6 +36,7 @@ void bhv_rotating_exclamation_box_loop(void) {
 }
 
 void exclamation_box_act_0(void) {
+    o->oExclamationBoxForce = FALSE;
     if (o->oBehParams2ndByte < 3) {
         o->oAnimState = o->oBehParams2ndByte;
         if ((save_file_get_flags() & D_8032F0C0[o->oBehParams2ndByte])
@@ -52,13 +53,13 @@ void exclamation_box_act_0(void) {
 void exclamation_box_act_1(void) {
     cur_obj_become_intangible();
     if (o->oTimer == 0) {
-        spawn_object(o, MODEL_EXCLAMATION_POINT, bhvRotatingExclamationMark);
-        cur_obj_set_model(MODEL_EXCLAMATION_BOX_OUTLINE);
+        spawn_object(o, smlua_model_util_load(E_MODEL_EXCLAMATION_POINT), bhvRotatingExclamationMark);
+        cur_obj_set_model(smlua_model_util_load(E_MODEL_EXCLAMATION_BOX_OUTLINE));
     }
     if ((save_file_get_flags() & D_8032F0C0[o->oBehParams2ndByte])
         || ((o->oBehParams >> 24) & 0xFF) != 0) {
         o->oAction = 2;
-        cur_obj_set_model(MODEL_EXCLAMATION_BOX);
+        cur_obj_set_model(smlua_model_util_load(E_MODEL_EXCLAMATION_BOX));
     }
 }
 
@@ -71,16 +72,23 @@ void exclamation_box_act_2(void) {
         o->oPosY = o->oHomeY;
         o->oGraphYOffset = 0.0f;
     }
-    if (cur_obj_was_attacked_or_ground_pounded()) {
-        cur_obj_become_intangible();
-        o->oExclamationBoxUnkFC = 0x4000;
-        o->oVelY = 30.0f;
-        o->oGravity = -8.0f;
-        o->oFloorHeight = o->oPosY;
-        o->oAction = 3;
-#ifdef VERSION_SH
-        queue_rumble_data(5, 80);
-#endif
+
+    u8 isNearest = (nearest_mario_state_to_object(o) == &gMarioStates[0]);
+    if (o->oExclamationBoxForce || isNearest) {
+        if (o->oExclamationBoxForce || (isNearest && cur_obj_was_attacked_or_ground_pounded())) {
+            if (!o->oExclamationBoxForce) {
+                o->oExclamationBoxForce = TRUE;
+                network_send_object(o);
+                o->oExclamationBoxForce = FALSE;
+            }
+            cur_obj_become_intangible();
+            o->oExclamationBoxUnkFC = 0x4000;
+            o->oVelY = 30.0f;
+            o->oGravity = -8.0f;
+            o->oFloorHeight = o->oPosY;
+            o->oAction = 3;
+            queue_rumble_data_object(o, 5, 80);
+        }
     }
     load_object_collision_model();
 }
@@ -103,18 +111,51 @@ void exclamation_box_act_3(void) {
         o->oAction = 4;
 }
 
+static s32 exclamation_replace_model(struct MarioState* m, s32 model) {
+    switch (model) {
+        case MODEL_MARIOS_CAP:              return m->character->capModelId;
+        case MODEL_MARIOS_METAL_CAP:        return m->character->capMetalModelId;
+        case MODEL_MARIOS_WING_CAP:         return m->character->capWingModelId;
+        case MODEL_MARIOS_WINGED_METAL_CAP: return m->character->capMetalWingModelId;
+        default:                            return model;
+    }
+}
+
 void exclamation_box_spawn_contents(struct Struct802C0DF0 *a0, u8 a1) {
+    struct MarioState* m = nearest_mario_state_to_object(o);
+    struct Object* player = m->marioObj;
     struct Object *sp1C = NULL;
+
+    if (o->oExclamationBoxForce) {
+        return;
+    }
 
     while (a0->unk0 != 99) {
         if (a1 == a0->unk0) {
-            sp1C = spawn_object(o, a0->model, a0->behavior);
-            sp1C->oVelY = 20.0f;
-            sp1C->oForwardVel = 3.0f;
-            sp1C->oMoveAngleYaw = gMarioObject->oMoveAngleYaw;
+            s32 model = exclamation_replace_model(m, a0->model);
+
+            sp1C = spawn_object(o, model, a0->behavior);
+            if (sp1C != NULL) {
+                sp1C->oVelY = 20.0f;
+                sp1C->oForwardVel = 3.0f;
+                sp1C->oMoveAngleYaw = player->oMoveAngleYaw;
+                sp1C->globalPlayerIndex = player->globalPlayerIndex;
+            }
             o->oBehParams |= a0->unk2 << 24;
             if (a0->model == 122)
                 o->oFlags |= 0x4000;
+
+            // send non-star spawn events
+            // stars cant be sent here to due jankiness in oBehParams
+            if (a0->behavior != smlua_override_behavior(bhvSpawnedStar) && sp1C != NULL) {
+                // hack: if any other sync objects get spawned here we have to check for them
+                if (a0->behavior == smlua_override_behavior(bhvKoopaShell)) {
+                    sync_object_set_id(sp1C);
+                }
+                struct Object* spawn_objects[] = { sp1C };
+                u32 models[] = { model };
+                network_send_spawn_objects(spawn_objects, models, 1);
+            }
             break;
         }
         a0++;
@@ -126,21 +167,46 @@ void exclamation_box_act_4(void) {
     spawn_mist_particles_variable(0, 0, 46.0f);
     spawn_triangle_break_particles(20, 139, 0.3f, o->oAnimState);
     create_sound_spawner(SOUND_GENERAL_BREAK_BOX);
-    if (o->oBehParams2ndByte < 3) {
+    if (o->oBehParams2ndByte <= 3) {
         o->oAction = 5;
         cur_obj_hide();
-    } else
-        obj_mark_for_deletion(o);
+    } else {
+        o->oAction = 6;
+        cur_obj_become_intangible();
+        cur_obj_hide();
+    }
 }
 
 void exclamation_box_act_5(void) {
-    if (o->oTimer > 300)
+    o->oExclamationBoxForce = FALSE;
+    if (o->oTimer > 300) {
         o->oAction = 2;
+        sync_object_forget_last_reliable_packet(o->oSyncID);
+    }
+}
+void exclamation_box_act_6(void) {
+    o->oExclamationBoxForce = FALSE;
+    if (o->oTimer > 1000)
+        obj_mark_for_deletion(o);
 }
 
 void (*sExclamationBoxActions[])(void) = { exclamation_box_act_0, exclamation_box_act_1,
                                            exclamation_box_act_2, exclamation_box_act_3,
-                                           exclamation_box_act_4, exclamation_box_act_5 };
+                                           exclamation_box_act_4, exclamation_box_act_5,
+                                           exclamation_box_act_6 };
+
+void bhv_exclamation_box_init(void) {
+    struct SyncObject* so = sync_object_init(o, SYNC_DISTANCE_ONLY_EVENTS);
+    if (so) {
+        so->syncDeathEvent = FALSE;
+        sync_object_init_field(o, &o->oExclamationBoxForce);
+        sync_object_init_field(o, &o->areaTimer);
+    }
+
+    o->areaTimerType = AREA_TIMER_TYPE_MAXIMUM;
+    o->areaTimer = 0;
+    o->areaTimerDuration = 300;
+}
 
 void bhv_exclamation_box_loop(void) {
     cur_obj_scale(2.0f);

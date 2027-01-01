@@ -22,11 +22,24 @@ void bhv_haunted_chair_init(void) {
     } else {
         o->oHauntedChairUnkF4 = 1;
     }
+
+    sync_object_init(o, 4000.0f);
+    sync_object_init_field(o, &o->oFaceAnglePitch);
+    sync_object_init_field(o, &o->oFaceAngleRoll);
+    sync_object_init_field(o, &o->oFaceAngleYaw);
+    sync_object_init_field(o, &o->oHauntedChairUnk104);
+    sync_object_init_field(o, &o->oHauntedChairUnkF4);
+    sync_object_init_field(o, &o->oHauntedChairUnkF8);
+    sync_object_init_field(o, &o->oHauntedChairUnkFC);
+    sync_object_init_field(o, &o->oMoveAnglePitch);
+    sync_object_init_field(o, &o->oMoveAngleYaw);
 }
 
 void haunted_chair_act_0(void) {
     s16 val0E;
-    f32 val08;
+
+    struct Object* player = nearest_player_to_object(o);
+    s32 distanceToPlayer = dist_between_objects(o, player);
 
     if (o->parentObj != o) {
         if (o->oHauntedChairUnk104 == 0) {
@@ -59,12 +72,14 @@ void haunted_chair_act_0(void) {
                              4000.0f, 20.0f, 2.0f);
         }
     } else if (o->oHauntedChairUnkF4 != 0) {
-        if (o->oDistanceToMario < 500.0f) {
+        if (distanceToPlayer < 500.0f) {
             o->oHauntedChairUnkF4 -= 1;
         }
         o->oTimer = 0.0f;
     } else {
         if ((o->oTimer & 0x8) != 0) {
+            f32 val08;
+
             if (o->oFaceAnglePitch < 0) {
                 cur_obj_play_sound_2(SOUND_GENERAL_HAUNTED_CHAIR_MOVE);
                 val08 = 4.0f;
@@ -76,7 +91,6 @@ void haunted_chair_act_0(void) {
             o->oHomeZ -= val08;
 
             o->oFaceAnglePitch = o->oFaceAngleRoll = (s32)(50.0f * val08);
-            ;
         } else {
             o->oFaceAnglePitch = o->oFaceAngleRoll = 0;
         }
@@ -95,6 +109,10 @@ void haunted_chair_act_0(void) {
 void haunted_chair_act_1(void) {
     cur_obj_update_floor_and_walls();
 
+    struct MarioState* marioState = nearest_mario_state_to_object(o);
+    struct Object* player = marioState->marioObj;
+    s32 angleToPlayer = obj_angle_to_object(o, player);
+
     if (o->oTimer < 70) {
         if (o->oTimer < 50) {
             o->oVelY = 6.0f;
@@ -109,8 +127,8 @@ void haunted_chair_act_1(void) {
         if (o->oHauntedChairUnkF4 != 0) {
             if (--o->oHauntedChairUnkF4 == 0) {
                 cur_obj_play_sound_2(SOUND_GENERAL_HAUNTED_CHAIR);
-                o->oMoveAnglePitch = obj_turn_pitch_toward_mario(120.0f, 0);
-                o->oMoveAngleYaw = o->oAngleToMario;
+                o->oMoveAnglePitch = obj_turn_pitch_toward_mario(marioState, 120.0f, 0);
+                o->oMoveAngleYaw = angleToPlayer;
                 obj_compute_vel_from_move_pitch(50.0f);
             } else if (o->oHauntedChairUnkF4 > 20) {
                 if (gGlobalTimer % 4 == 0) {

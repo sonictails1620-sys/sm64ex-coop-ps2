@@ -10,9 +10,6 @@
 #include "segment2.h"
 #include "sm64.h"
 
-#ifndef TARGET_N64
-#define BETTER_SKYBOX_POSITION_PRECISION
-#endif
 
 /**
  * @file skybox.c
@@ -48,21 +45,14 @@
  * first, in a display list with the Z buffer disabled
  */
 struct Skybox {
-    /// The camera's yaw, from 0 to 65536, which maps to 0 to 360 degrees
-    u16 yaw;
-    /// The camera's pitch, which is bounded by +-16384, which maps to -90 to 90 degrees
-    s16 pitch;
-#ifdef BETTER_SKYBOX_POSITION_PRECISION
+    /// The camera's yaw, from 0 to (M_PI*2), which maps to 0 to 360 degrees
+    f32 yaw;
+    /// The camera's pitch, which is bounded by +-(M_PI/2), which maps to -90 to 90 degrees
+    f32 pitch;
     /// The skybox's X position in world space
     f32 scaledX;
     /// The skybox's Y position in world space
     f32 scaledY;
-#else
-    /// The skybox's X position in world space
-    s32 scaledX;
-    /// The skybox's Y position in world space
-    s32 scaledY;
-#endif
 
     /// The index of the upper-left tile in the 3x3 grid that gets drawn
     s32 upperLeftTile;
@@ -70,7 +60,9 @@ struct Skybox {
 
 struct Skybox sSkyBoxInfo[2];
 
-typedef const u8 *const SkyboxTexture[80];
+typedef const Texture *const SkyboxTexture[80];
+
+extern u8 gRenderingInterpolated;
 
 extern SkyboxTexture bbh_skybox_ptrlist;
 extern SkyboxTexture bidw_skybox_ptrlist;
@@ -82,6 +74,7 @@ extern SkyboxTexture clouds_skybox_ptrlist;
 extern SkyboxTexture ssl_skybox_ptrlist;
 extern SkyboxTexture water_skybox_ptrlist;
 extern SkyboxTexture wdw_skybox_ptrlist;
+Texture* gCustomSkyboxPtrList[80] = { NULL };
 
 SkyboxTexture *sSkyboxTextures[10] = {
     &water_skybox_ptrlist,
@@ -145,32 +138,15 @@ u8 sSkyboxColors[][3] = {
  *                 (how far is the camera rotated from 0, scaled 0 to 1)   *
  *                 (the screen width)
  */
-#ifdef BETTER_SKYBOX_POSITION_PRECISION
-f32
-#else
-s32
-#endif
-calculate_skybox_scaled_x(s8 player, f32 fov) {
+f32 calculate_skybox_scaled_x(s8 player, f32 fov) {
     f32 yaw = sSkyBoxInfo[player].yaw;
 
     //! double literals are used instead of floats
-    f32 yawScaled = SCREEN_WIDTH * 360.0 * yaw / (fov * 65536.0);
-
-#ifdef BETTER_SKYBOX_POSITION_PRECISION
-    f32 scaledX = yawScaled;
+    f32 scaledX = SCREEN_WIDTH * 180.0 * yaw / (fov * M_PI);
 
     if (scaledX > SKYBOX_WIDTH) {
         scaledX -= (s32) scaledX / SKYBOX_WIDTH * SKYBOX_WIDTH;
     }
-#else
-    // Round the scaled yaw. Since yaw is a u16, it doesn't need to check for < 0
-    s32 scaledX = yawScaled + 0.5;
-
-    if (scaledX > SKYBOX_WIDTH) {
-        scaledX -= scaledX / SKYBOX_WIDTH * SKYBOX_WIDTH;
-    }
-#endif
-
     return SKYBOX_WIDTH - scaledX;
 }
 
@@ -180,27 +156,16 @@ calculate_skybox_scaled_x(s8 player, f32 fov) {
  * fov may have been used in an earlier version, but the developers changed the function to always use
  * 90 degrees.
  */
-#ifdef BETTER_SKYBOX_POSITION_PRECISION
-f32
-#else
-s32
-#endif
-calculate_skybox_scaled_y(s8 player, UNUSED f32 fov) {
+f32 calculate_skybox_scaled_y(s8 player, UNUSED f32 fov) {
     // Convert pitch to degrees. Pitch is bounded between -90 (looking down) and 90 (looking up).
-    f32 pitchInDegrees = (f32) sSkyBoxInfo[player].pitch * 360.0 / 65535.0;
+    f32 pitchInDegrees = sSkyBoxInfo[player].pitch * 180.0 / M_PI;
 
     // Scale by 360 / fov
     f32 degreesToScale = 360.0f * pitchInDegrees / 90.0;
 
-#ifdef BETTER_SKYBOX_POSITION_PRECISION
-    f32 scaledY = degreesToScale + 5 * SKYBOX_TILE_HEIGHT;
-#else
-    s32 roundedY = round_float(degreesToScale);
-
     // Since pitch can be negative, and the tile grid starts 1 octant above the camera's focus, add
     // 5 octants to the y position
-    s32 scaledY = roundedY + 5 * SKYBOX_TILE_HEIGHT;
-#endif
+    f32 scaledY = degreesToScale + 5 * SKYBOX_TILE_HEIGHT;
 
     if (scaledY > SKYBOX_HEIGHT) {
         scaledY = SKYBOX_HEIGHT;
@@ -214,7 +179,7 @@ calculate_skybox_scaled_y(s8 player, UNUSED f32 fov) {
 /**
  * Converts the upper left xPos and yPos to the index of the upper left tile in the skybox.
  */
-static int get_top_left_tile_idx(s8 player) {
+static s32 get_top_left_tile_idx(s8 player) {
     s32 tileCol = sSkyBoxInfo[player].scaledX / SKYBOX_TILE_WIDTH;
     s32 tileRow = (SKYBOX_HEIGHT - sSkyBoxInfo[player].scaledY) / SKYBOX_TILE_HEIGHT;
 
@@ -228,10 +193,19 @@ static int get_top_left_tile_idx(s8 player) {
  *                  into an x and y by modulus and division by SKYBOX_COLS. x and y are then scaled by
  *                  SKYBOX_TILE_WIDTH to get a point in world space.
  */
-Vtx *make_skybox_rect(s32 tileIndex, s8 colorIndex) {
-    Vtx *verts = alloc_display_list(4 * sizeof(*verts));
-    s16 x = tileIndex % SKYBOX_COLS * SKYBOX_TILE_WIDTH;
-    s16 y = SKYBOX_HEIGHT - tileIndex / SKYBOX_COLS * SKYBOX_TILE_HEIGHT;
+Vtx *make_skybox_rect(s32 tileIndex, s8 colorIndex, s32 row, s32 col) {
+    extern Vtx* gBackgroundSkyboxVerts[3][3];
+
+    Vtx *verts;
+    if (gRenderingInterpolated) {
+        verts = gBackgroundSkyboxVerts[row][col];
+    } else {
+        verts = alloc_display_list(4 * sizeof(*verts));
+        gBackgroundSkyboxVerts[row][col] = verts;
+    }
+
+    f32 x = tileIndex % SKYBOX_COLS * SKYBOX_TILE_WIDTH;
+    f32 y = SKYBOX_HEIGHT - tileIndex / SKYBOX_COLS * SKYBOX_TILE_HEIGHT;
 
     if (verts != NULL) {
         make_vertex(verts, 0, x, y, -1, 0, 0, sSkyboxColors[colorIndex][0], sSkyboxColors[colorIndex][1],
@@ -259,9 +233,17 @@ void draw_skybox_tile_grid(Gfx **dlist, s8 background, s8 player, s8 colorIndex)
     for (row = 0; row < 3; row++) {
         for (col = 0; col < 3; col++) {
             s32 tileIndex = sSkyBoxInfo[player].upperLeftTile + row * SKYBOX_COLS + col;
-            const u8 *const texture =
-                (*(SkyboxTexture *) segmented_to_virtual(sSkyboxTextures[background]))[tileIndex];
-            Vtx *vertices = make_skybox_rect(tileIndex, colorIndex);
+            // UGLY HACK: if the camera moves weird after a level transition this can go too high
+            if (tileIndex < 0)  { tileIndex = 0;  }
+            if (tileIndex > 79) { tileIndex = 79; }
+            Texture* texture = NULL;
+            if (background >= 10) {
+                texture = gCustomSkyboxPtrList[tileIndex];
+            } else {
+                texture = (Texture*)(*(SkyboxTexture *) segmented_to_virtual(sSkyboxTextures[background]))[tileIndex];
+            }
+
+            Vtx *vertices = make_skybox_rect(tileIndex, colorIndex, row, col);
 
             gLoadBlockTexture((*dlist)++, 32, 32, G_IM_FMT_RGBA, texture);
             gSPVertex((*dlist)++, VIRTUAL_TO_PHYSICAL(vertices), 4, 0);
@@ -275,9 +257,16 @@ void *create_skybox_ortho_matrix(s8 player) {
     f32 right = sSkyBoxInfo[player].scaledX + SCREEN_WIDTH;
     f32 bottom = sSkyBoxInfo[player].scaledY - SCREEN_HEIGHT;
     f32 top = sSkyBoxInfo[player].scaledY;
-    Mtx *mtx = alloc_display_list(sizeof(*mtx));
 
-#ifdef WIDESCREEN
+    extern Mtx* gBackgroundSkyboxMtx;
+    Mtx *mtx;
+    if (gRenderingInterpolated) {
+        mtx = gBackgroundSkyboxMtx;
+    } else {
+        mtx = alloc_display_list(sizeof(*mtx));
+        gBackgroundSkyboxMtx = mtx;
+    }
+
     f32 half_width = (4.0f / 3.0f) / GFX_DIMENSIONS_ASPECT_RATIO * SCREEN_WIDTH / 2;
     f32 center = (sSkyBoxInfo[player].scaledX + SCREEN_WIDTH / 2);
     if (half_width < SCREEN_WIDTH / 2) {
@@ -285,7 +274,6 @@ void *create_skybox_ortho_matrix(s8 player) {
         left = center - half_width;
         right = center + half_width;
     }
-#endif
 
     if (mtx != NULL) {
         guOrtho(mtx, left, right, bottom, top, 0.0f, 3.0f, 1.0f);
@@ -299,8 +287,18 @@ void *create_skybox_ortho_matrix(s8 player) {
  * Creates the skybox's display list, then draws the 3x3 grid of tiles.
  */
 Gfx *init_skybox_display_list(s8 player, s8 background, s8 colorIndex) {
+    extern Gfx* gBackgroundSkyboxGfx;
+
     s32 dlCommandCount = 5 + (3 * 3) * 7; // 5 for the start and end, plus 9 skybox tiles
-    void *skybox = alloc_display_list(dlCommandCount * sizeof(Gfx));
+
+    void *skybox;
+    if (gRenderingInterpolated) {
+        skybox = gBackgroundSkyboxGfx;
+    } else {
+        skybox = alloc_display_list(dlCommandCount * sizeof(Gfx));
+        gBackgroundSkyboxGfx = (Gfx*)skybox;
+    }
+
     Gfx *dlist = skybox;
 
     if (skybox == NULL) {
@@ -345,8 +343,11 @@ Gfx *create_skybox_facing_camera(s8 player, s8 background, f32 fov,
     //! fov is always set to 90.0f. If this line is removed, then the game crashes because fov is 0 on
     //! the first frame, which causes a floating point divide by 0
     fov = 90.0f;
-    sSkyBoxInfo[player].yaw = atan2s(cameraFaceZ, cameraFaceX);
-    sSkyBoxInfo[player].pitch = atan2s(sqrtf(cameraFaceX * cameraFaceX + cameraFaceZ * cameraFaceZ), cameraFaceY);
+
+    sSkyBoxInfo[player].yaw = (M_PI / 2.0) - atan2(cameraFaceZ, cameraFaceX);
+    if (sSkyBoxInfo[player].yaw < 0) { sSkyBoxInfo[player].yaw += M_PI * 2.0; }
+    sSkyBoxInfo[player].pitch = (M_PI / 2.0) - atan2(sqrtf(cameraFaceX * cameraFaceX + cameraFaceZ * cameraFaceZ), cameraFaceY);
+
     sSkyBoxInfo[player].scaledX = calculate_skybox_scaled_x(player, fov);
     sSkyBoxInfo[player].scaledY = calculate_skybox_scaled_y(player, fov);
     sSkyBoxInfo[player].upperLeftTile = get_top_left_tile_idx(player);

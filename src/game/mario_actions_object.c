@@ -7,9 +7,14 @@
 #include "mario.h"
 #include "audio/external.h"
 #include "interaction.h"
-#include "audio_defines.h"
 #include "engine/math_util.h"
-#include "thread6.h"
+#include "rumble_init.h"
+#include "behavior_data.h"
+#include "pc/debuglog.h"
+#include "pc/configfile.h"
+#include "pc/network/network.h"
+#include "object_helpers.h"
+#include "pc/lua/smlua.h"
 
 /**
  * Used by act_punching() to determine Mario's forward velocity during each
@@ -37,7 +42,7 @@ s32 mario_update_punch_sequence(struct MarioState *m) {
 
     switch (m->actionArg) {
         case 0:
-            play_sound(SOUND_MARIO_PUNCH_YAH, m->marioObj->header.gfx.cameraToObject);
+            play_character_sound(m, CHAR_SOUND_PUNCH_YAH);
             // Fall-through:
         case 1:
             set_mario_animation(m, MARIO_ANIM_FIRST_PUNCH);
@@ -47,7 +52,7 @@ s32 mario_update_punch_sequence(struct MarioState *m) {
                 m->actionArg = 1;
             }
 
-            if (m->marioObj->header.gfx.unk38.animFrame >= 2) {
+            if (m->marioObj->header.gfx.animInfo.animFrame >= 2) {
                 if (mario_check_object_grab(m)) {
                     return TRUE;
                 }
@@ -63,7 +68,7 @@ s32 mario_update_punch_sequence(struct MarioState *m) {
         case 2:
             set_mario_animation(m, MARIO_ANIM_FIRST_PUNCH_FAST);
 
-            if (m->marioObj->header.gfx.unk38.animFrame <= 0) {
+            if (m->marioObj->header.gfx.animInfo.animFrame <= 0) {
                 m->flags |= MARIO_PUNCHING;
             }
 
@@ -77,7 +82,7 @@ s32 mario_update_punch_sequence(struct MarioState *m) {
             break;
 
         case 3:
-            play_sound(SOUND_MARIO_PUNCH_WAH, m->marioObj->header.gfx.cameraToObject);
+            play_character_sound(m, CHAR_SOUND_PUNCH_WAH);
             // Fall-through:
         case 4:
             set_mario_animation(m, MARIO_ANIM_SECOND_PUNCH);
@@ -87,7 +92,7 @@ s32 mario_update_punch_sequence(struct MarioState *m) {
                 m->actionArg = 4;
             }
 
-            if (m->marioObj->header.gfx.unk38.animFrame > 0) {
+            if (m->marioObj->header.gfx.animInfo.animFrame > 0) {
                 m->flags |= MARIO_PUNCHING;
             }
 
@@ -98,7 +103,7 @@ s32 mario_update_punch_sequence(struct MarioState *m) {
 
         case 5:
             set_mario_animation(m, MARIO_ANIM_SECOND_PUNCH_FAST);
-            if (m->marioObj->header.gfx.unk38.animFrame <= 0) {
+            if (m->marioObj->header.gfx.animInfo.animFrame <= 0) {
                 m->flags |= MARIO_PUNCHING;
             }
 
@@ -112,7 +117,7 @@ s32 mario_update_punch_sequence(struct MarioState *m) {
             break;
 
         case 6:
-            play_mario_action_sound(m, SOUND_MARIO_PUNCH_HOO, 1);
+            play_mario_action_sound(m, CHAR_SOUND_PUNCH_HOO, 1);
             animFrame = set_mario_animation(m, MARIO_ANIM_GROUND_KICK);
             if (animFrame == 0) {
                 m->marioBodyState->punchState = (2 << 6) | 6;
@@ -128,9 +133,9 @@ s32 mario_update_punch_sequence(struct MarioState *m) {
             break;
 
         case 9:
-            play_mario_action_sound(m, SOUND_MARIO_PUNCH_HOO, 1);
+            play_mario_action_sound(m, CHAR_SOUND_PUNCH_HOO, 1);
             set_mario_animation(m, MARIO_ANIM_BREAKDANCE);
-            animFrame = m->marioObj->header.gfx.unk38.animFrame;
+            animFrame = m->marioObj->header.gfx.animInfo.animFrame;
 
             if (animFrame >= 2 && animFrame < 8) {
                 m->flags |= MARIO_TRIPPING;
@@ -187,11 +192,16 @@ s32 act_picking_up(struct MarioState *m) {
         // to unload. This allows you to pick up a vacant or newly loaded object
         // slot (cloning via fake object).
         mario_grab_used_object(m);
-        play_sound_if_no_flag(m, SOUND_MARIO_HRMM, MARIO_MARIO_SOUND_PLAYED);
-        m->actionState = 1;
+        if (m->heldObj != NULL) {
+            play_character_sound_if_no_flag(m, CHAR_SOUND_HRMM, MARIO_MARIO_SOUND_PLAYED);
+            m->actionState = 1;
+        } else {
+            set_mario_action(m, ACT_IDLE, 0);
+            return FALSE;
+        }
     }
 
-    if (m->actionState == 1) {
+    if (m->actionState == 1 && m->heldObj != NULL) {
         if (m->heldObj->oInteractionSubtype & INT_SUBTYPE_GRABS_MARIO) {
             m->marioBodyState->grabPos = GRAB_POS_HEAVY_OBJ;
             set_mario_animation(m, MARIO_ANIM_GRAB_HEAVY_OBJECT);
@@ -263,11 +273,9 @@ s32 act_throwing(struct MarioState *m) {
 
     if (++m->actionTimer == 7) {
         mario_throw_held_object(m);
-        play_sound_if_no_flag(m, SOUND_MARIO_WAH2, MARIO_MARIO_SOUND_PLAYED);
+        play_character_sound_if_no_flag(m, CHAR_SOUND_WAH2, MARIO_MARIO_SOUND_PLAYED);
         play_sound_if_no_flag(m, SOUND_ACTION_THROW, MARIO_ACTION_SOUND_PLAYED);
-#ifdef VERSION_SH
-        queue_rumble_data(3, 50);
-#endif
+        queue_rumble_data_mario(m, 3, 50);
     }
 
     animated_stationary_ground_step(m, MARIO_ANIM_GROUND_THROW, ACT_IDLE);
@@ -285,11 +293,9 @@ s32 act_heavy_throw(struct MarioState *m) {
 
     if (++m->actionTimer == 13) {
         mario_drop_held_object(m);
-        play_sound_if_no_flag(m, SOUND_MARIO_WAH2, MARIO_MARIO_SOUND_PLAYED);
+        play_character_sound_if_no_flag(m, CHAR_SOUND_WAH2, MARIO_MARIO_SOUND_PLAYED);
         play_sound_if_no_flag(m, SOUND_ACTION_THROW, MARIO_ACTION_SOUND_PLAYED);
-#ifdef VERSION_SH
-        queue_rumble_data(3, 50);
-#endif
+        queue_rumble_data_mario(m, 3, 50);
     }
 
     animated_stationary_ground_step(m, MARIO_ANIM_HEAVY_THROW, ACT_IDLE);
@@ -314,15 +320,24 @@ s32 act_stomach_slide_stop(struct MarioState *m) {
 }
 
 s32 act_picking_up_bowser(struct MarioState *m) {
+    if (m->playerIndex != 0) {
+        m->usedObj = cur_obj_nearest_object_with_behavior(bhvBowser);
+    }
     if (m->actionState == 0) {
         m->actionState = 1;
         m->angleVel[1] = 0;
         m->marioBodyState->grabPos = GRAB_POS_BOWSER;
         mario_grab_used_object(m);
-#ifdef VERSION_SH
-        queue_rumble_data(5, 80);
-#endif
-        play_sound(SOUND_MARIO_HRMM, m->marioObj->header.gfx.cameraToObject);
+        if (m->heldObj != NULL) {
+            queue_rumble_data_mario(m, 5, 80);
+            play_character_sound(m, CHAR_SOUND_HRMM);
+            if (m->playerIndex == 0) {
+                network_send_object(m->heldObj);
+            } else {
+                set_mario_action(m, ACT_IDLE, 0);
+                return FALSE;
+            }
+        }
     }
 
     set_mario_animation(m, MARIO_ANIM_GRAB_BOWSER);
@@ -335,22 +350,39 @@ s32 act_picking_up_bowser(struct MarioState *m) {
 }
 
 s32 act_holding_bowser(struct MarioState *m) {
+    if (m->playerIndex != 0) {
+        if (m->marioBodyState->grabPos != GRAB_POS_BOWSER) {
+            m->usedObj = cur_obj_nearest_object_with_behavior(bhvBowser);
+            m->actionState = 1;
+            m->angleVel[1] = 0;
+            m->marioBodyState->grabPos = GRAB_POS_BOWSER;
+            mario_grab_used_object(m);
+            if (m->heldObj != NULL) {
+                queue_rumble_data_mario(m, 5, 80);
+                play_character_sound(m, CHAR_SOUND_HRMM);
+            } else {
+                set_mario_action(m, ACT_IDLE, 0);
+                return FALSE;
+            }
+        }
+    }
+
     s16 spin;
 
-    if (m->input & INPUT_B_PRESSED) {
+    if (m->playerIndex == 0 && m->input & INPUT_B_PRESSED) {
 #ifndef VERSION_JP
         if (m->angleVel[1] <= -0xE00 || m->angleVel[1] >= 0xE00) {
-            play_sound(SOUND_MARIO_SO_LONGA_BOWSER, m->marioObj->header.gfx.cameraToObject);
+            play_character_sound(m, CHAR_SOUND_SO_LONGA_BOWSER);
         } else {
-            play_sound(SOUND_MARIO_HERE_WE_GO, m->marioObj->header.gfx.cameraToObject);
+            play_character_sound(m, CHAR_SOUND_HERE_WE_GO);
         }
 #else
-        play_sound(SOUND_MARIO_HERE_WE_GO, m->marioObj->header.gfx.cameraToObject);
+        play_character_sound(m, CHAR_SOUND_HERE_WE_GO);
 #endif
         return set_mario_action(m, ACT_RELEASING_BOWSER, 0);
     }
 
-    if (m->angleVel[1] == 0) {
+    if (m->playerIndex == 0 && m->angleVel[1] == 0) {
         if (m->actionTimer++ > 120) {
             return set_mario_action(m, ACT_RELEASING_BOWSER, 1);
         }
@@ -397,15 +429,11 @@ s32 act_holding_bowser(struct MarioState *m) {
 
     // play sound on overflow
     if (m->angleVel[1] <= -0x100 && spin < m->faceAngle[1]) {
-#ifdef VERSION_SH
-        queue_rumble_data(4, 20);
-#endif
+        queue_rumble_data_mario(m, 4, 20);
         play_sound(SOUND_OBJ_BOWSER_SPINNING, m->marioObj->header.gfx.cameraToObject);
     }
     if (m->angleVel[1] >= 0x100 && spin > m->faceAngle[1]) {
-#ifdef VERSION_SH
-        queue_rumble_data(4, 20);
-#endif
+        queue_rumble_data_mario(m, 4, 20);
         play_sound(SOUND_OBJ_BOWSER_SPINNING, m->marioObj->header.gfx.cameraToObject);
     }
 
@@ -420,16 +448,12 @@ s32 act_holding_bowser(struct MarioState *m) {
 }
 
 s32 act_releasing_bowser(struct MarioState *m) {
-    if (++m->actionTimer == 1) {
+    if (++m->actionTimer == 1 && m->playerIndex == 0) {
         if (m->actionArg == 0) {
-#ifdef VERSION_SH
-            queue_rumble_data(4, 50);
-#endif
+            queue_rumble_data_mario(m, 5, 50);
             mario_throw_held_object(m);
         } else {
-#ifdef VERSION_SH
-            queue_rumble_data(4, 50);
-#endif
+            queue_rumble_data_mario(m, 4, 50);
             mario_drop_held_object(m);
         }
     }
@@ -440,6 +464,8 @@ s32 act_releasing_bowser(struct MarioState *m) {
 }
 
 s32 check_common_object_cancels(struct MarioState *m) {
+    if (m->playerIndex != 0) { return FALSE; }
+
     f32 waterSurface = m->waterLevel - 100;
     if (m->pos[1] < waterSurface) {
         return set_water_plunge_action(m);
@@ -467,23 +493,29 @@ s32 mario_execute_object_action(struct MarioState *m) {
         return TRUE;
     }
 
-    /* clang-format off */
-    switch (m->action) {
-        case ACT_PUNCHING:           cancel = act_punching(m);           break;
-        case ACT_PICKING_UP:         cancel = act_picking_up(m);         break;
-        case ACT_DIVE_PICKING_UP:    cancel = act_dive_picking_up(m);    break;
-        case ACT_STOMACH_SLIDE_STOP: cancel = act_stomach_slide_stop(m); break;
-        case ACT_PLACING_DOWN:       cancel = act_placing_down(m);       break;
-        case ACT_THROWING:           cancel = act_throwing(m);           break;
-        case ACT_HEAVY_THROW:        cancel = act_heavy_throw(m);        break;
-        case ACT_PICKING_UP_BOWSER:  cancel = act_picking_up_bowser(m);  break;
-        case ACT_HOLDING_BOWSER:     cancel = act_holding_bowser(m);     break;
-        case ACT_RELEASING_BOWSER:   cancel = act_releasing_bowser(m);   break;
+    if (!smlua_call_action_hook(ACTION_HOOK_EVERY_FRAME, m, &cancel)) {
+        /* clang-format off */
+        switch (m->action) {
+            case ACT_PUNCHING:           cancel = act_punching(m);           break;
+            case ACT_PICKING_UP:         cancel = act_picking_up(m);         break;
+            case ACT_DIVE_PICKING_UP:    cancel = act_dive_picking_up(m);    break;
+            case ACT_STOMACH_SLIDE_STOP: cancel = act_stomach_slide_stop(m); break;
+            case ACT_PLACING_DOWN:       cancel = act_placing_down(m);       break;
+            case ACT_THROWING:           cancel = act_throwing(m);           break;
+            case ACT_HEAVY_THROW:        cancel = act_heavy_throw(m);        break;
+            case ACT_PICKING_UP_BOWSER:  cancel = act_picking_up_bowser(m);  break;
+            case ACT_HOLDING_BOWSER:     cancel = act_holding_bowser(m);     break;
+            case ACT_RELEASING_BOWSER:   cancel = act_releasing_bowser(m);   break;
+            default:
+                LOG_ERROR("Attempted to execute unimplemented action '%04X'", m->action);
+                set_mario_action(m, ACT_IDLE, 0);
+                return false;
+        }
+        /* clang-format on */
     }
-    /* clang-format on */
 
     if (!cancel && (m->input & INPUT_IN_WATER)) {
-        m->particleFlags |= PARTICLE_IDLE_WATER_WAVE;
+        set_mario_particle_flags(m, PARTICLE_IDLE_WATER_WAVE, FALSE);
     }
 
     return cancel;

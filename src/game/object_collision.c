@@ -9,10 +9,8 @@
 
 struct Object *debug_print_obj_collision(struct Object *a) {
     struct Object *sp24;
-    UNUSED s32 unused;
-    s32 i;
 
-    for (i = 0; i < a->numCollidedObjs; i++) {
+    for (s32 i = 0; i < a->numCollidedObjs; i++) {
         print_debug_top_down_objectinfo("ON", 0);
         sp24 = a->collidedObjs[i];
         if (sp24 != gMarioObject) {
@@ -22,7 +20,54 @@ struct Object *debug_print_obj_collision(struct Object *a) {
     return NULL;
 }
 
-int detect_object_hitbox_overlap(struct Object *a, struct Object *b) {
+int detect_player_hitbox_overlap(struct MarioState* local, struct MarioState* remote) {
+    if (local->marioObj == NULL || local->marioObj->oIntangibleTimer != 0) { return FALSE; }
+    if (remote->marioObj == NULL || remote->marioObj->oIntangibleTimer != 0) { return FALSE; }
+
+    struct Object* a = local->marioObj;
+    f32* aTorso = local->marioBodyState->torsoPos;
+
+    struct Object* b = remote->marioObj;
+    f32* bTorso = remote->marioBodyState->torsoPos;
+
+    f32 sp3C = aTorso[1] - a->hitboxDownOffset;
+    f32 sp38 = bTorso[1] - b->hitboxDownOffset;
+    f32 dx = aTorso[0] - bTorso[0];
+    UNUSED f32 sp30 = sp3C - sp38;
+    f32 dz = aTorso[2] - bTorso[2];
+    f32 collisionRadius = (a->hitboxRadius + b->hitboxRadius) * 2.25f;
+    f32 distance = sqrtf(dx * dx + dz * dz);
+
+    if (collisionRadius > distance) {
+        f32 sp20 = a->hitboxHeight + sp3C;
+        f32 sp1C = b->hitboxHeight + sp38;
+
+        if (sp3C > sp1C) {
+            return FALSE;
+        }
+        if (sp20 < sp38) {
+            return FALSE;
+        }
+        if (a->numCollidedObjs >= 4) {
+            return FALSE;
+        }
+        if (b->numCollidedObjs >= 4) {
+            return FALSE;
+        }
+        a->collidedObjs[a->numCollidedObjs] = b;
+        b->collidedObjs[b->numCollidedObjs] = a;
+        a->collidedObjInteractTypes |= b->oInteractType;
+        b->collidedObjInteractTypes |= a->oInteractType;
+        a->numCollidedObjs++;
+        b->numCollidedObjs++;
+        return TRUE;
+    }
+
+    //! no return value
+    return FALSE;
+}
+
+s32 detect_object_hitbox_overlap(struct Object *a, struct Object *b) {
     f32 sp3C = a->oPosY - a->hitboxDownOffset;
     f32 sp38 = b->oPosY - b->hitboxDownOffset;
     f32 dx = a->oPosX - b->oPosX;
@@ -30,6 +75,11 @@ int detect_object_hitbox_overlap(struct Object *a, struct Object *b) {
     f32 dz = a->oPosZ - b->oPosZ;
     f32 collisionRadius = a->hitboxRadius + b->hitboxRadius;
     f32 distance = sqrtf(dx * dx + dz * dz);
+
+    // do not check for player interactions here
+    if ((a->oInteractType & INTERACT_PLAYER) && (b->oInteractType & INTERACT_PLAYER)) {
+        return 0;
+    }
 
     if (collisionRadius > distance) {
         f32 sp20 = a->hitboxHeight + sp3C;
@@ -56,10 +106,10 @@ int detect_object_hitbox_overlap(struct Object *a, struct Object *b) {
         return 1;
     }
 
-    //! no return value
+    return 0;
 }
 
-int detect_object_hurtbox_overlap(struct Object *a, struct Object *b) {
+s32 detect_object_hurtbox_overlap(struct Object *a, struct Object *b) {
     f32 sp3C = a->oPosY - a->hitboxDownOffset;
     f32 sp38 = b->oPosY - b->hitboxDownOffset;
     f32 sp34 = a->oPosX - b->oPosX;
@@ -68,7 +118,7 @@ int detect_object_hurtbox_overlap(struct Object *a, struct Object *b) {
     f32 sp28 = a->hurtboxRadius + b->hurtboxRadius;
     f32 sp24 = sqrtf(sp34 * sp34 + sp2C * sp2C);
 
-    if (a == gMarioObject) {
+    if ((a->oInteractType & INTERACT_PLAYER) && a->oBehParams == 1) {
         b->oInteractionSubtype |= INT_SUBTYPE_DELAY_INVINCIBILITY;
     }
 
@@ -82,13 +132,13 @@ int detect_object_hurtbox_overlap(struct Object *a, struct Object *b) {
         if (sp20 < sp38) {
             return 0;
         }
-        if (a == gMarioObject) {
+        if ((a->oInteractType & INTERACT_PLAYER) && a->oBehParams == 1) {
             b->oInteractionSubtype &= ~INT_SUBTYPE_DELAY_INVINCIBILITY;
         }
         return 1;
     }
 
-    //! no return value
+    return 0;
 }
 
 void clear_object_collision(struct Object *a) {
@@ -136,6 +186,11 @@ void check_player_object_collision(void) {
         check_collision_in_list(sp18, (struct Object *) gObjectLists[OBJ_LIST_DESTRUCTIVE].next,
                       (struct Object *) &gObjectLists[OBJ_LIST_DESTRUCTIVE]);
         sp18 = (struct Object *) sp18->header.next;
+    }
+
+    extern struct MarioState gMarioStates[];
+    for (s32 i = 1; i < MAX_PLAYERS; i++) {
+        detect_player_hitbox_overlap(&gMarioStates[0], &gMarioStates[i]);
     }
 }
 

@@ -2,7 +2,6 @@
 
 #include "sm64.h"
 #include "area.h"
-#include "audio/data.h"
 #include "audio/external.h"
 #include "camera.h"
 #include "engine/graph_node.h"
@@ -13,10 +12,20 @@
 #include "mario.h"
 #include "mario_step.h"
 #include "save_file.h"
-#include "thread6.h"
+#include "rumble_init.h"
+#ifdef BETTERCAMERA
+#include "bettercamera.h"
+#endif
+#include "behavior_table.h"
+#include "object_helpers.h"
+#include "pc/debuglog.h"
+#include "pc/configfile.h"
+#include "pc/network/network.h"
+#include "pc/lua/smlua.h"
+#include "pc/cheats.h"
 
 void play_flip_sounds(struct MarioState *m, s16 frame1, s16 frame2, s16 frame3) {
-    s32 animFrame = m->marioObj->header.gfx.unk38.animFrame;
+    s32 animFrame = m->marioObj->header.gfx.animInfo.animFrame;
     if (animFrame == frame1 || animFrame == frame2 || animFrame == frame3) {
         play_sound(SOUND_ACTION_SPIN, m->marioObj->header.gfx.cameraToObject);
     }
@@ -27,7 +36,7 @@ void play_far_fall_sound(struct MarioState *m) {
     if (!(action & ACT_FLAG_INVULNERABLE) && action != ACT_TWIRLING && action != ACT_FLYING
         && !(m->flags & MARIO_UNKNOWN_18)) {
         if (m->peakHeight - m->pos[1] > 1150.0f) {
-            play_sound(SOUND_MARIO_WAAAOOOW, m->marioObj->header.gfx.cameraToObject);
+            play_character_sound(m, CHAR_SOUND_WAAAOOOW);
             m->flags |= MARIO_UNKNOWN_18;
         }
     }
@@ -36,15 +45,16 @@ void play_far_fall_sound(struct MarioState *m) {
 #ifndef VERSION_JP
 void play_knockback_sound(struct MarioState *m) {
     if (m->actionArg == 0 && (m->forwardVel <= -28.0f || m->forwardVel >= 28.0f)) {
-        play_sound_if_no_flag(m, SOUND_MARIO_DOH, MARIO_MARIO_SOUND_PLAYED);
+        play_character_sound_if_no_flag(m, CHAR_SOUND_DOH, MARIO_MARIO_SOUND_PLAYED);
     } else {
-        play_sound_if_no_flag(m, SOUND_MARIO_UH, MARIO_MARIO_SOUND_PLAYED);
+        play_character_sound_if_no_flag(m, CHAR_SOUND_UH, MARIO_MARIO_SOUND_PLAYED);
     }
 }
 #endif
 
 s32 lava_boost_on_wall(struct MarioState *m) {
-    m->faceAngle[1] = atan2s(m->wall->normal.z, m->wall->normal.x);
+    if (Cheats.enabled && Cheats.godMode) { return FALSE; }
+    m->faceAngle[1] = atan2s(m->wallNormal[2], m->wallNormal[0]);
 
     if (m->forwardVel < 24.0f) {
         m->forwardVel = 24.0f;
@@ -54,12 +64,14 @@ s32 lava_boost_on_wall(struct MarioState *m) {
         m->hurtCounter += (m->flags & MARIO_CAP_ON_HEAD) ? 12 : 18;
     }
 
-    play_sound(SOUND_MARIO_ON_FIRE, m->marioObj->header.gfx.cameraToObject);
+    play_character_sound(m, CHAR_SOUND_ON_FIRE);
     update_mario_sound_and_camera(m);
     return drop_and_set_mario_action(m, ACT_LAVA_BOOST, 1);
 }
 
 s32 check_fall_damage(struct MarioState *m, u32 hardFallAction) {
+    if (Cheats.enabled && Cheats.godMode) { return FALSE; }
+    
     f32 fallHeight;
     f32 damageHeight;
 
@@ -69,11 +81,11 @@ s32 check_fall_damage(struct MarioState *m, u32 hardFallAction) {
 #pragma GCC diagnostic ignored "-Wtype-limits"
 
     //! Never true
-    if (m->actionState == ACT_GROUND_POUND) {
+    /*if (m->actionState == ACT_GROUND_POUND) {
         damageHeight = 600.0f;
-    } else {
+    } else {*/
         damageHeight = 1150.0f;
-    }
+    //}
 
 #pragma GCC diagnostic pop
 
@@ -81,20 +93,17 @@ s32 check_fall_damage(struct MarioState *m, u32 hardFallAction) {
         if (m->vel[1] < -55.0f) {
             if (fallHeight > 3000.0f) {
                 m->hurtCounter += (m->flags & MARIO_CAP_ON_HEAD) ? 16 : 24;
-#ifdef VERSION_SH
-                queue_rumble_data(5, 80);
-#endif
-                set_camera_shake_from_hit(SHAKE_FALL_DAMAGE);
-                play_sound(SOUND_MARIO_ATTACKED, m->marioObj->header.gfx.cameraToObject);
+                queue_rumble_data_mario(m, 5, 80);
+                if (m->playerIndex == 0) { set_camera_shake_from_hit(SHAKE_FALL_DAMAGE); }
+                play_character_sound(m, CHAR_SOUND_ATTACKED);
                 return drop_and_set_mario_action(m, hardFallAction, 4);
             } else if (fallHeight > damageHeight && !mario_floor_is_slippery(m)) {
                 m->hurtCounter += (m->flags & MARIO_CAP_ON_HEAD) ? 8 : 12;
                 m->squishTimer = 30;
-#ifdef VERSION_SH
-                queue_rumble_data(5, 80);
-#endif
-                set_camera_shake_from_hit(SHAKE_FALL_DAMAGE);
-                play_sound(SOUND_MARIO_ATTACKED, m->marioObj->header.gfx.cameraToObject);
+
+                queue_rumble_data_mario(m, 5, 80);
+                if (m->playerIndex == 0) { set_camera_shake_from_hit(SHAKE_FALL_DAMAGE); }
+                play_character_sound(m, CHAR_SOUND_ATTACKED);
             }
         }
     }
@@ -110,12 +119,14 @@ s32 check_kick_or_dive_in_air(struct MarioState *m) {
 }
 
 s32 should_get_stuck_in_ground(struct MarioState *m) {
+    if (m->floor == NULL) { return FALSE; }
+
     u32 terrainType = m->area->terrainType & TERRAIN_MASK;
     struct Surface *floor = m->floor;
     s32 flags = floor->flags;
     s32 type = floor->type;
 
-    if (floor != NULL && (terrainType == TERRAIN_SNOW || terrainType == TERRAIN_SAND)
+    if ((terrainType == TERRAIN_SNOW || terrainType == TERRAIN_SAND)
         && type != SURFACE_BURNING && SURFACE_IS_NOT_HARD(type)) {
         if (!(flags & 0x01) && m->peakHeight - m->pos[1] > 1000.0f && floor->normal.y >= 0.8660254f) {
             return TRUE;
@@ -128,15 +139,14 @@ s32 should_get_stuck_in_ground(struct MarioState *m) {
 s32 check_fall_damage_or_get_stuck(struct MarioState *m, u32 hardFallAction) {
     if (should_get_stuck_in_ground(m)) {
 #ifdef VERSION_JP
-        play_sound(SOUND_MARIO_OOOF, m->marioObj->header.gfx.cameraToObject);
+        play_character_sound(m, CHAR_SOUND_OOOF);
 #else
-        play_sound(SOUND_MARIO_OOOF2, m->marioObj->header.gfx.cameraToObject);
+        play_character_sound(m, CHAR_SOUND_OOOF2);
 #endif
-        m->particleFlags |= PARTICLE_MIST_CIRCLE;
+        set_mario_particle_flags(m, PARTICLE_MIST_CIRCLE, FALSE);
         drop_and_set_mario_action(m, ACT_FEET_STUCK_IN_GROUND, 0);
-#ifdef VERSION_SH
-        queue_rumble_data(5, 80);
-#endif
+
+        queue_rumble_data_mario(m, 5, 80);
         return TRUE;
     }
 
@@ -371,6 +381,10 @@ u32 common_air_action_step(struct MarioState *m, u32 landAction, s32 animation, 
     update_air_without_turn(m);
 
     stepResult = perform_air_step(m, stepArg);
+    if (m->action == ACT_BUBBLED && stepResult == AIR_STEP_HIT_LAVA_WALL) {
+        stepResult = AIR_STEP_HIT_WALL;
+    }
+
     switch (stepResult) {
         case AIR_STEP_NONE:
             set_mario_animation(m, animation);
@@ -386,9 +400,7 @@ u32 common_air_action_step(struct MarioState *m, u32 landAction, s32 animation, 
             set_mario_animation(m, animation);
 
             if (m->forwardVel > 16.0f) {
-#ifdef VERSION_SH
-                queue_rumble_data(5, 40);
-#endif
+                queue_rumble_data_mario(m, 5, 40);
                 mario_bonk_reflection(m, FALSE);
                 m->faceAngle[1] += 0x8000;
 
@@ -409,7 +421,7 @@ u32 common_air_action_step(struct MarioState *m, u32 landAction, s32 animation, 
                     // that the final quarter step detects a ledge, but you are
                     // not able to ledge grab it.
                     if (m->forwardVel >= 38.0f) {
-                        m->particleFlags |= PARTICLE_VERTICAL_STAR;
+                        set_mario_particle_flags(m, PARTICLE_VERTICAL_STAR, FALSE);
                         set_mario_action(m, ACT_BACKWARD_AIR_KB, 0);
                     } else {
                         if (m->forwardVel > 8.0f) {
@@ -468,14 +480,14 @@ s32 act_double_jump(struct MarioState *m) {
         return set_mario_action(m, ACT_GROUND_POUND, 0);
     }
 
-    play_mario_sound(m, SOUND_ACTION_TERRAIN_JUMP, SOUND_MARIO_HOOHOO);
+    play_mario_sound(m, SOUND_ACTION_TERRAIN_JUMP, CHAR_SOUND_HOOHOO);
     common_air_action_step(m, ACT_DOUBLE_JUMP_LAND, animation,
                            AIR_STEP_CHECK_LEDGE_GRAB | AIR_STEP_CHECK_HANG);
     return FALSE;
 }
 
 s32 act_triple_jump(struct MarioState *m) {
-    if (gSpecialTripleJump) {
+    if (m == &gMarioStates[0] && m->specialTripleJump) {
         return set_mario_action(m, ACT_SPECIAL_TRIPLE_JUMP, 0);
     }
 
@@ -490,15 +502,13 @@ s32 act_triple_jump(struct MarioState *m) {
 #ifndef VERSION_JP
     play_mario_sound(m, SOUND_ACTION_TERRAIN_JUMP, 0);
 #else
-    play_mario_sound(m, SOUND_ACTION_TERRAIN_JUMP, SOUND_MARIO_YAHOO);
+    play_mario_sound(m, SOUND_ACTION_TERRAIN_JUMP, CHAR_SOUND_YAHOO);
 #endif
 
     common_air_action_step(m, ACT_TRIPLE_JUMP_LAND, MARIO_ANIM_TRIPLE_JUMP, 0);
-#ifdef VERSION_SH
     if (m->action == ACT_TRIPLE_JUMP_LAND) {
-        queue_rumble_data(5, 40);
+        queue_rumble_data_mario(m, 5, 40);
     }
-#endif
     play_flip_sounds(m, 2, 8, 20);
     return FALSE;
 }
@@ -508,19 +518,18 @@ s32 act_backflip(struct MarioState *m) {
         return set_mario_action(m, ACT_GROUND_POUND, 0);
     }
 
-    play_mario_sound(m, SOUND_ACTION_TERRAIN_JUMP, SOUND_MARIO_YAH_WAH_HOO);
+    play_mario_sound(m, SOUND_ACTION_TERRAIN_JUMP, CHAR_SOUND_YAH_WAH_HOO);
     common_air_action_step(m, ACT_BACKFLIP_LAND, MARIO_ANIM_BACKFLIP, 0);
-#ifdef VERSION_SH
+
     if (m->action == ACT_BACKFLIP_LAND) {
-        queue_rumble_data(5, 40);
+        queue_rumble_data_mario(m, 5, 40);
     }
-#endif
     play_flip_sounds(m, 2, 3, 17);
     return FALSE;
 }
 
 s32 act_freefall(struct MarioState *m) {
-    s32 animation;
+    s32 animation = 0;
 
     if (m->input & INPUT_B_PRESSED) {
         return set_mario_action(m, ACT_DIVE, 0);
@@ -551,7 +560,7 @@ s32 act_hold_jump(struct MarioState *m) {
         return drop_and_set_mario_action(m, ACT_FREEFALL, 0);
     }
 
-    if ((m->input & INPUT_B_PRESSED) && !(m->heldObj->oInteractionSubtype & INT_SUBTYPE_HOLDABLE_NPC)) {
+    if ((m->input & INPUT_B_PRESSED) && !(m->heldObj != NULL && m->heldObj->oInteractionSubtype & INT_SUBTYPE_HOLDABLE_NPC)) {
         return set_mario_action(m, ACT_AIR_THROW, 0);
     }
 
@@ -577,7 +586,7 @@ s32 act_hold_freefall(struct MarioState *m) {
         return drop_and_set_mario_action(m, ACT_FREEFALL, 0);
     }
 
-    if ((m->input & INPUT_B_PRESSED) && !(m->heldObj->oInteractionSubtype & INT_SUBTYPE_HOLDABLE_NPC)) {
+    if ((m->input & INPUT_B_PRESSED) && !(m->heldObj != NULL && m->heldObj->oInteractionSubtype & INT_SUBTYPE_HOLDABLE_NPC)) {
         return set_mario_action(m, ACT_AIR_THROW, 0);
     }
 
@@ -605,9 +614,9 @@ s32 act_side_flip(struct MarioState *m) {
         m->marioObj->header.gfx.angle[1] += 0x8000;
     }
 
-    // (this need to be on one line to match on PAL)
+    // This must be one line to match on -O2
     // clang-format off
-    if (m->marioObj->header.gfx.unk38.animFrame == 6) play_sound(SOUND_ACTION_SIDE_FLIP_UNK, m->marioObj->header.gfx.cameraToObject);
+    if (m->marioObj->header.gfx.animInfo.animFrame == 6) play_sound(SOUND_ACTION_SIDE_FLIP_UNK, m->marioObj->header.gfx.cameraToObject);
     // clang-format on
     return FALSE;
 }
@@ -634,19 +643,18 @@ s32 act_long_jump(struct MarioState *m) {
         animation = MARIO_ANIM_SLOW_LONGJUMP;
     }
 
-    play_mario_sound(m, SOUND_ACTION_TERRAIN_JUMP, SOUND_MARIO_YAHOO);
+    play_mario_sound(m, SOUND_ACTION_TERRAIN_JUMP, CHAR_SOUND_YAHOO);
 
     if (m->floor->type == SURFACE_VERTICAL_WIND && m->actionState == 0) {
-        play_sound(SOUND_MARIO_HERE_WE_GO, m->marioObj->header.gfx.cameraToObject);
+        play_character_sound(m, CHAR_SOUND_HERE_WE_GO);
         m->actionState = 1;
     }
 
     common_air_action_step(m, ACT_LONG_JUMP_LAND, animation, AIR_STEP_CHECK_LEDGE_GRAB);
-#ifdef VERSION_SH
+
     if (m->action == ACT_LONG_JUMP_LAND) {
-        queue_rumble_data(5, 40);
+        queue_rumble_data_mario(m, 5, 40);
     }
-#endif
     return FALSE;
 }
 
@@ -713,12 +721,15 @@ s32 act_twirling(struct MarioState *m) {
     }
 
     m->marioObj->header.gfx.angle[1] += m->twirlYaw;
+#ifdef VERSION_SH
+    reset_rumble_timers();
+#endif
     return FALSE;
 }
 
 s32 act_dive(struct MarioState *m) {
     if (m->actionArg == 0) {
-        play_mario_sound(m, SOUND_ACTION_THROW, SOUND_MARIO_HOOHOO);
+        play_mario_sound(m, SOUND_ACTION_THROW, CHAR_SOUND_HOOHOO);
     } else {
         play_mario_sound(m, SOUND_ACTION_TERRAIN_JUMP, 0);
     }
@@ -726,9 +737,11 @@ s32 act_dive(struct MarioState *m) {
     set_mario_animation(m, MARIO_ANIM_DIVE);
     if (mario_check_object_grab(m)) {
         mario_grab_used_object(m);
-        m->marioBodyState->grabPos = GRAB_POS_LIGHT_OBJ;
-        if (m->action != ACT_DIVE) {
-            return TRUE;
+        if (m->heldObj != NULL) {
+            m->marioBodyState->grabPos = GRAB_POS_LIGHT_OBJ;
+            if (m->action != ACT_DIVE) {
+                return TRUE;
+            }
         }
     }
 
@@ -747,15 +760,13 @@ s32 act_dive(struct MarioState *m) {
 
         case AIR_STEP_LANDED:
             if (should_get_stuck_in_ground(m) && m->faceAngle[0] == -0x2AAA) {
-#ifdef VERSION_SH
-                queue_rumble_data(5, 80);
-#endif
+                queue_rumble_data_mario(m, 5, 80);
 #ifdef VERSION_JP
-                play_sound(SOUND_MARIO_OOOF, m->marioObj->header.gfx.cameraToObject);
+                play_character_sound(m, CHAR_SOUND_OOOF);
 #else
-                play_sound(SOUND_MARIO_OOOF2, m->marioObj->header.gfx.cameraToObject);
+                play_character_sound(m, CHAR_SOUND_OOOF2);
 #endif
-                m->particleFlags |= PARTICLE_MIST_CIRCLE;
+                set_mario_particle_flags(m, PARTICLE_MIST_CIRCLE, FALSE);
                 drop_and_set_mario_action(m, ACT_HEAD_STUCK_IN_GROUND, 0);
             } else if (!check_fall_damage(m, ACT_HARD_FORWARD_GROUND_KB)) {
                 if (m->heldObj == NULL) {
@@ -775,7 +786,7 @@ s32 act_dive(struct MarioState *m) {
                 m->vel[1] = 0.0f;
             }
 
-            m->particleFlags |= PARTICLE_VERTICAL_STAR;
+            set_mario_particle_flags(m, PARTICLE_VERTICAL_STAR, FALSE);
             drop_and_set_mario_action(m, ACT_BACKWARD_AIR_KB, 0);
             break;
 
@@ -792,7 +803,7 @@ s32 act_air_throw(struct MarioState *m) {
         mario_throw_held_object(m);
     }
 
-    play_sound_if_no_flag(m, SOUND_MARIO_WAH2, MARIO_MARIO_SOUND_PLAYED);
+    play_character_sound_if_no_flag(m, CHAR_SOUND_WAH2, MARIO_MARIO_SOUND_PLAYED);
     set_mario_animation(m, MARIO_ANIM_THROW_LIGHT_OBJECT);
     update_air_without_turn(m);
 
@@ -826,7 +837,7 @@ s32 act_water_jump(struct MarioState *m) {
     switch (perform_air_step(m, AIR_STEP_CHECK_LEDGE_GRAB)) {
         case AIR_STEP_LANDED:
             set_mario_action(m, ACT_JUMP_LAND, 0);
-            set_camera_mode(m->area->camera, m->area->camera->defMode, 1);
+            if (m->playerIndex == 0) { set_camera_mode(m->area->camera, m->area->camera->defMode, 1); }
             break;
 
         case AIR_STEP_HIT_WALL:
@@ -838,7 +849,7 @@ s32 act_water_jump(struct MarioState *m) {
             set_mario_animation(m, MARIO_ANIM_IDLE_ON_LEDGE);
 #endif
             set_mario_action(m, ACT_LEDGE_GRAB, 0);
-            set_camera_mode(m->area->camera, m->area->camera->defMode, 1);
+            if (m->playerIndex == 0) { set_camera_mode(m->area->camera, m->area->camera->defMode, 1); }
             break;
 
         case AIR_STEP_HIT_LAVA_WALL:
@@ -864,7 +875,7 @@ s32 act_hold_water_jump(struct MarioState *m) {
     switch (perform_air_step(m, 0)) {
         case AIR_STEP_LANDED:
             set_mario_action(m, ACT_HOLD_JUMP_LAND, 0);
-            set_camera_mode(m->area->camera, m->area->camera->defMode, 1);
+            if (m->playerIndex == 0) { set_camera_mode(m->area->camera, m->area->camera->defMode, 1); }
             break;
 
         case AIR_STEP_HIT_WALL:
@@ -935,8 +946,8 @@ s32 act_ground_pound(struct MarioState *m) {
         }
 
         m->actionTimer++;
-        if (m->actionTimer >= m->marioObj->header.gfx.unk38.curAnim->unk08 + 4) {
-            play_sound(SOUND_MARIO_GROUND_POUND_WAH, m->marioObj->header.gfx.cameraToObject);
+        if (m->actionTimer >= m->marioObj->header.gfx.animInfo.curAnim->loopEnd + 4) {
+            play_character_sound(m, CHAR_SOUND_GROUND_POUND_WAH);
             m->actionState = 1;
         }
     } else {
@@ -945,31 +956,29 @@ s32 act_ground_pound(struct MarioState *m) {
         stepResult = perform_air_step(m, 0);
         if (stepResult == AIR_STEP_LANDED) {
             if (should_get_stuck_in_ground(m)) {
-#ifdef VERSION_SH
-                queue_rumble_data(5, 80);
-#endif
+                queue_rumble_data_mario(m, 5, 80);
 #ifdef VERSION_JP
-                play_sound(SOUND_MARIO_OOOF, m->marioObj->header.gfx.cameraToObject);
+                play_character_sound(m, CHAR_SOUND_OOOF);
 #else
-                play_sound(SOUND_MARIO_OOOF2, m->marioObj->header.gfx.cameraToObject);
+                play_character_sound(m, CHAR_SOUND_OOOF2);
 #endif
-                m->particleFlags |= PARTICLE_MIST_CIRCLE;
+                set_mario_particle_flags(m, PARTICLE_MIST_CIRCLE, FALSE);
                 set_mario_action(m, ACT_BUTT_STUCK_IN_GROUND, 0);
             } else {
                 play_mario_heavy_landing_sound(m, SOUND_ACTION_TERRAIN_HEAVY_LANDING);
                 if (!check_fall_damage(m, ACT_HARD_BACKWARD_GROUND_KB)) {
-                    m->particleFlags |= PARTICLE_MIST_CIRCLE | PARTICLE_HORIZONTAL_STAR;
+                    set_mario_particle_flags(m, (PARTICLE_MIST_CIRCLE | PARTICLE_HORIZONTAL_STAR), FALSE);
                     set_mario_action(m, ACT_GROUND_POUND_LAND, 0);
                 }
             }
-            set_camera_shake_from_hit(SHAKE_GROUND_POUND);
+            if (m->playerIndex == 0) { set_camera_shake_from_hit(SHAKE_GROUND_POUND); }
         } else if (stepResult == AIR_STEP_HIT_WALL) {
             mario_set_forward_vel(m, -16.0f);
             if (m->vel[1] > 0.0f) {
                 m->vel[1] = 0.0f;
             }
 
-            m->particleFlags |= PARTICLE_VERTICAL_STAR;
+            set_mario_particle_flags(m, PARTICLE_VERTICAL_STAR, FALSE);
             set_mario_action(m, ACT_BACKWARD_AIR_KB, 0);
         }
     }
@@ -987,18 +996,22 @@ s32 act_burning_jump(struct MarioState *m) {
     }
 
     set_mario_animation(m, m->actionArg == 0 ? MARIO_ANIM_SINGLE_JUMP : MARIO_ANIM_FIRE_LAVA_BURN);
-    m->particleFlags |= PARTICLE_FIRE;
+    set_mario_particle_flags(m, PARTICLE_FIRE, FALSE);
     play_sound(SOUND_MOVING_LAVA_BURN, m->marioObj->header.gfx.cameraToObject);
 
     m->marioObj->oMarioBurnTimer += 3;
 
     m->health -= 10;
     if (m->health < 0x100) {
-        m->health = 0xFF;
+        if (m != &gMarioStates[0]) {
+            // never kill remote marios
+            m->health = 0x100;
+        } else {
+            m->health = 0xFF;
+        }
     }
-#ifdef VERSION_SH
-    reset_rumble_timers();
-#endif
+
+    reset_rumble_timers(m);
     return FALSE;
 }
 
@@ -1011,21 +1024,25 @@ s32 act_burning_fall(struct MarioState *m) {
     }
 
     set_mario_animation(m, MARIO_ANIM_GENERAL_FALL);
-    m->particleFlags |= PARTICLE_FIRE;
+    set_mario_particle_flags(m, PARTICLE_FIRE, FALSE);
     m->marioObj->oMarioBurnTimer += 3;
 
     m->health -= 10;
     if (m->health < 0x100) {
-        m->health = 0xFF;
+        if (m != &gMarioStates[0]) {
+            // never kill remote marios
+            m->health = 0x100;
+        } else {
+            m->health = 0xFF;
+        }
     }
-#ifdef VERSION_SH
-    reset_rumble_timers();
-#endif
+
+    reset_rumble_timers(m);
     return FALSE;
 }
 
 s32 act_crazy_box_bounce(struct MarioState *m) {
-    f32 minSpeed;
+    f32 minSpeed = 32;
 
     if (m->actionTimer == 0) {
         switch (m->actionArg) {
@@ -1065,14 +1082,14 @@ s32 act_crazy_box_bounce(struct MarioState *m) {
             if (m->actionArg < 2) {
                 set_mario_action(m, ACT_CRAZY_BOX_BOUNCE, m->actionArg + 1);
             } else {
-                m->heldObj->oInteractStatus = INT_STATUS_STOP_RIDING;
-                m->heldObj = NULL;
+                if (m->heldObj != NULL && m->playerIndex == 0) {
+                    m->heldObj->oInteractStatus = INT_STATUS_STOP_RIDING;
+                    m->heldObj = NULL;
+                }
                 set_mario_action(m, ACT_STOMACH_SLIDE, 0);
             }
-#ifdef VERSION_SH
-            queue_rumble_data(5, 80);
-#endif
-            m->particleFlags |= PARTICLE_MIST_CIRCLE;
+            queue_rumble_data_mario(m, 5, 80);
+            set_mario_particle_flags(m, PARTICLE_MIST_CIRCLE, FALSE);
             break;
 
         case AIR_STEP_HIT_WALL:
@@ -1092,7 +1109,13 @@ u32 common_air_knockback_step(struct MarioState *m, u32 landAction, u32 hardFall
                               f32 speed) {
     u32 stepResult;
 
-    mario_set_forward_vel(m, speed);
+    if (m->knockbackTimer == 0) {
+        if (m->interactObj == NULL || !(m->interactObj->oInteractType & INTERACT_PLAYER)) {
+            mario_set_forward_vel(m, speed);
+        }
+    } else {
+        m->knockbackTimer = 10;
+    }
 
     stepResult = perform_air_step(m, 0);
     switch (stepResult) {
@@ -1101,11 +1124,9 @@ u32 common_air_knockback_step(struct MarioState *m, u32 landAction, u32 hardFall
             break;
 
         case AIR_STEP_LANDED:
-#ifdef VERSION_SH
             if (m->action == ACT_SOFT_BONK) {
-                queue_rumble_data(5, 80);
+                queue_rumble_data_mario(m, 5, 40);
             }
-#endif
             if (!check_fall_damage_or_get_stuck(m, hardFallAction)) {
 #ifndef VERSION_JP
                 if (m->action == ACT_THROWN_FORWARD || m->action == ACT_THROWN_BACKWARD) {
@@ -1149,13 +1170,13 @@ s32 check_wall_kick(struct MarioState *m) {
 
 s32 act_backward_air_kb(struct MarioState *m) {
     if (check_wall_kick(m)) {
-        return 1;
+        return TRUE;
     }
 
 #ifndef VERSION_JP
     play_knockback_sound(m);
 #else
-    play_sound_if_no_flag(m, SOUND_MARIO_UH, MARIO_MARIO_SOUND_PLAYED);
+    play_character_sound_if_no_flag(m, CHAR_SOUND_UH, MARIO_MARIO_SOUND_PLAYED);
 #endif
     common_air_knockback_step(m, ACT_BACKWARD_GROUND_KB, ACT_HARD_BACKWARD_GROUND_KB, 0x0002, -16.0f);
     return FALSE;
@@ -1163,13 +1184,13 @@ s32 act_backward_air_kb(struct MarioState *m) {
 
 s32 act_forward_air_kb(struct MarioState *m) {
     if (check_wall_kick(m)) {
-        return 1;
+        return TRUE;
     }
 
 #ifndef VERSION_JP
     play_knockback_sound(m);
 #else
-    play_sound_if_no_flag(m, SOUND_MARIO_UH, MARIO_MARIO_SOUND_PLAYED);
+    play_character_sound_if_no_flag(m, CHAR_SOUND_UH, MARIO_MARIO_SOUND_PLAYED);
 #endif
     common_air_knockback_step(m, ACT_FORWARD_GROUND_KB, ACT_HARD_FORWARD_GROUND_KB, 0x002D, 16.0f);
     return FALSE;
@@ -1179,7 +1200,7 @@ s32 act_hard_backward_air_kb(struct MarioState *m) {
 #ifndef VERSION_JP
     play_knockback_sound(m);
 #else
-    play_sound_if_no_flag(m, SOUND_MARIO_UH, MARIO_MARIO_SOUND_PLAYED);
+    play_character_sound_if_no_flag(m, CHAR_SOUND_UH, MARIO_MARIO_SOUND_PLAYED);
 #endif
     common_air_knockback_step(m, ACT_HARD_BACKWARD_GROUND_KB, ACT_HARD_BACKWARD_GROUND_KB, 0x0002,
                               -16.0f);
@@ -1190,7 +1211,7 @@ s32 act_hard_forward_air_kb(struct MarioState *m) {
 #ifndef VERSION_JP
     play_knockback_sound(m);
 #else
-    play_sound_if_no_flag(m, SOUND_MARIO_UH, MARIO_MARIO_SOUND_PLAYED);
+    play_character_sound_if_no_flag(m, CHAR_SOUND_UH, MARIO_MARIO_SOUND_PLAYED);
 #endif
     common_air_knockback_step(m, ACT_HARD_FORWARD_GROUND_KB, ACT_HARD_FORWARD_GROUND_KB, 0x002D, 16.0f);
     return FALSE;
@@ -1204,7 +1225,7 @@ s32 act_thrown_backward(struct MarioState *m) {
         landAction = ACT_BACKWARD_GROUND_KB;
     }
 
-    play_sound_if_no_flag(m, SOUND_MARIO_WAAAOOOW, MARIO_MARIO_SOUND_PLAYED);
+    play_character_sound_if_no_flag(m, CHAR_SOUND_WAAAOOOW, MARIO_MARIO_SOUND_PLAYED);
 
     common_air_knockback_step(m, landAction, ACT_HARD_BACKWARD_GROUND_KB, 0x0002, m->forwardVel);
 
@@ -1222,7 +1243,7 @@ s32 act_thrown_forward(struct MarioState *m) {
         landAction = ACT_FORWARD_GROUND_KB;
     }
 
-    play_sound_if_no_flag(m, SOUND_MARIO_WAAAOOOW, MARIO_MARIO_SOUND_PLAYED);
+    play_character_sound_if_no_flag(m, CHAR_SOUND_WAAAOOOW, MARIO_MARIO_SOUND_PLAYED);
 
     if (common_air_knockback_step(m, landAction, ACT_HARD_FORWARD_GROUND_KB, 0x002D, m->forwardVel)
         == AIR_STEP_NONE) {
@@ -1240,13 +1261,13 @@ s32 act_thrown_forward(struct MarioState *m) {
 
 s32 act_soft_bonk(struct MarioState *m) {
     if (check_wall_kick(m)) {
-        return 1;
+        return TRUE;
     }
 
 #ifndef VERSION_JP
     play_knockback_sound(m);
 #else
-    play_sound_if_no_flag(m, SOUND_MARIO_UH, MARIO_MARIO_SOUND_PLAYED);
+    play_character_sound_if_no_flag(m, CHAR_SOUND_UH, MARIO_MARIO_SOUND_PLAYED);
 #endif
 
     common_air_knockback_step(m, ACT_FREEFALL_LAND, ACT_HARD_BACKWARD_GROUND_KB, 0x0056, m->forwardVel);
@@ -1276,7 +1297,7 @@ s32 act_getting_blown(struct MarioState *m) {
 
     mario_set_forward_vel(m, m->forwardVel);
 #ifdef VERSION_JP
-    play_sound_if_no_flag(m, SOUND_MARIO_UH, MARIO_MARIO_SOUND_PLAYED);
+    play_character_sound_if_no_flag(m, CHAR_SOUND_UH, MARIO_MARIO_SOUND_PLAYED);
 #endif
     set_mario_animation(m, MARIO_ANIM_BACKWARD_AIR_KB);
 
@@ -1317,7 +1338,7 @@ s32 act_air_hit_wall(struct MarioState *m) {
             m->vel[1] = 0.0f;
         }
 
-        m->particleFlags |= PARTICLE_VERTICAL_STAR;
+        set_mario_particle_flags(m, PARTICLE_VERTICAL_STAR, FALSE);
         return set_mario_action(m, ACT_BACKWARD_AIR_KB, 0);
     } else {
         m->wallKickTimer = 5;
@@ -1339,10 +1360,9 @@ s32 act_air_hit_wall(struct MarioState *m) {
     //! Missing return statement. The returned value is the result of the call
     // to set_mario_animation. In practice, this value is nonzero.
     // This results in this action "cancelling" into itself. It is supposed to
-    // execute three times, each on a separate frame, but instead it executes
-    // three times on the same frame.
+    // execute on two frames, but instead it executes twice on the same frame.
     // This results in firsties only being possible for a single frame, instead
-    // of three.
+    // of two.
 }
 
 s32 act_forward_rollout(struct MarioState *m) {
@@ -1421,7 +1441,7 @@ s32 act_backward_rollout(struct MarioState *m) {
             break;
     }
 
-    if (m->actionState == 1 && m->marioObj->header.gfx.unk38.animFrame == 2) {
+    if (m->actionState == 1 && m->marioObj->header.gfx.animInfo.animFrame == 2) {
         m->actionState = 2;
     }
     return FALSE;
@@ -1449,7 +1469,7 @@ s32 act_butt_slide_air(struct MarioState *m) {
             if (m->vel[1] > 0.0f) {
                 m->vel[1] = 0.0f;
             }
-            m->particleFlags |= PARTICLE_VERTICAL_STAR;
+            set_mario_particle_flags(m, PARTICLE_VERTICAL_STAR, FALSE);
             set_mario_action(m, ACT_BACKWARD_AIR_KB, 0);
             break;
 
@@ -1490,7 +1510,7 @@ s32 act_hold_butt_slide_air(struct MarioState *m) {
             }
 
             mario_drop_held_object(m);
-            m->particleFlags |= PARTICLE_VERTICAL_STAR;
+            set_mario_particle_flags(m, PARTICLE_VERTICAL_STAR, FALSE);
             set_mario_action(m, ACT_BACKWARD_AIR_KB, 0);
             break;
 
@@ -1504,14 +1524,11 @@ s32 act_hold_butt_slide_air(struct MarioState *m) {
 }
 
 s32 act_lava_boost(struct MarioState *m) {
-#ifdef VERSION_SH
     if (!(m->flags & MARIO_MARIO_SOUND_PLAYED)) {
-        play_sound_if_no_flag(m, SOUND_MARIO_ON_FIRE, MARIO_MARIO_SOUND_PLAYED);
-        queue_rumble_data(5, 80);
+        play_character_sound_if_no_flag(m, CHAR_SOUND_ON_FIRE, MARIO_MARIO_SOUND_PLAYED);
+        queue_rumble_data_mario(m, 5, 80);
     }
-#else
-    play_sound_if_no_flag(m, SOUND_MARIO_ON_FIRE, MARIO_MARIO_SOUND_PLAYED);
-#endif
+    play_character_sound_if_no_flag(m, CHAR_SOUND_ON_FIRE, MARIO_MARIO_SOUND_PLAYED);
 
     if (!(m->input & INPUT_NONZERO_ANALOG)) {
         m->forwardVel = approach_f32(m->forwardVel, 0.0f, 0.35f, 0.35f);
@@ -1527,10 +1544,8 @@ s32 act_lava_boost(struct MarioState *m) {
                     m->hurtCounter += (m->flags & MARIO_CAP_ON_HEAD) ? 12 : 18;
                 }
                 m->vel[1] = 84.0f;
-                play_sound(SOUND_MARIO_ON_FIRE, m->marioObj->header.gfx.cameraToObject);
-#ifdef VERSION_SH
-                queue_rumble_data(5, 80);
-#endif
+                play_character_sound(m, CHAR_SOUND_ON_FIRE);
+                queue_rumble_data_mario(m, 5, 80);
             } else {
                 play_mario_heavy_landing_sound(m, SOUND_ACTION_TERRAIN_BODY_HIT_GROUND);
                 if (m->actionState < 2 && m->vel[1] < 0.0f) {
@@ -1555,26 +1570,42 @@ s32 act_lava_boost(struct MarioState *m) {
     set_mario_animation(m, MARIO_ANIM_FIRE_LAVA_BURN);
     if ((m->area->terrainType & TERRAIN_MASK) != TERRAIN_SNOW && !(m->flags & MARIO_METAL_CAP)
         && m->vel[1] > 0.0f) {
-        m->particleFlags |= PARTICLE_FIRE;
+        set_mario_particle_flags(m, PARTICLE_FIRE, FALSE);
         if (m->actionState == 0) {
             play_sound(SOUND_MOVING_LAVA_BURN, m->marioObj->header.gfx.cameraToObject);
         }
     }
 
     if (m->health < 0x100) {
-        level_trigger_warp(m, WARP_OP_DEATH);
+        if (m != &gMarioStates[0]) {
+            // never kill remote marios
+            m->health = 0x100;
+        } else {
+            bool allowDeath = true;
+            smlua_call_event_hooks_mario_param_ret_bool(HOOK_ON_DEATH, m, &allowDeath);
+            if (!allowDeath) {
+                reset_rumble_timers(m);
+                return FALSE;
+            }
+
+            if (mario_can_bubble(m)) {
+                m->health = 0xFF;
+                mario_set_bubbled(m);
+            } else {
+                level_trigger_warp(m, WARP_OP_DEATH);
+            }
+        }
     }
 
     m->marioBodyState->eyeState = MARIO_EYES_DEAD;
-#ifdef VERSION_SH
-    reset_rumble_timers();
-#endif
+
+    reset_rumble_timers(m);
     return FALSE;
 }
 
 s32 act_slide_kick(struct MarioState *m) {
-    if (m->actionState == 0 && m->actionTimer == 0) {
-        play_mario_sound(m, SOUND_ACTION_TERRAIN_JUMP, SOUND_MARIO_HOOHOO);
+    if (m->actionTimer == 0) {
+        play_mario_sound(m, SOUND_ACTION_TERRAIN_JUMP, CHAR_SOUND_HOOHOO);
         set_mario_animation(m, MARIO_ANIM_SLIDE_KICK);
     }
 
@@ -1610,7 +1641,7 @@ s32 act_slide_kick(struct MarioState *m) {
                 m->vel[1] = 0.0f;
             }
 
-            m->particleFlags |= PARTICLE_VERTICAL_STAR;
+            set_mario_particle_flags(m, PARTICLE_VERTICAL_STAR, FALSE);
 
             set_mario_action(m, ACT_BACKWARD_AIR_KB, 0);
             break;
@@ -1627,13 +1658,13 @@ s32 act_jump_kick(struct MarioState *m) {
     s32 animFrame;
 
     if (m->actionState == 0) {
-        play_sound_if_no_flag(m, SOUND_MARIO_PUNCH_HOO, MARIO_ACTION_SOUND_PLAYED);
-        m->marioObj->header.gfx.unk38.animID = -1;
+        play_character_sound_if_no_flag(m, CHAR_SOUND_PUNCH_HOO, MARIO_ACTION_SOUND_PLAYED);
+        m->marioObj->header.gfx.animInfo.animID = -1;
         set_mario_animation(m, MARIO_ANIM_AIR_KICK);
         m->actionState = 1;
     }
 
-    animFrame = m->marioObj->header.gfx.unk38.animFrame;
+    animFrame = m->marioObj->header.gfx.animInfo.animFrame;
     if (animFrame == 0) {
         m->marioBodyState->punchState = (2 << 6) | 6;
     }
@@ -1659,13 +1690,16 @@ s32 act_jump_kick(struct MarioState *m) {
 }
 
 s32 act_shot_from_cannon(struct MarioState *m) {
-    if (m->area->camera->mode != CAMERA_MODE_BEHIND_MARIO) {
+    // only allow for local player
+    u8 allowCameraChange = (m->playerIndex == 0);
+
+    if (allowCameraChange && m->area->camera->mode != CAMERA_MODE_BEHIND_MARIO) {
         m->statusForCamera->cameraEvent = CAM_EVENT_SHOT_FROM_CANNON;
     }
 
     mario_set_forward_vel(m, m->forwardVel);
 
-    play_sound_if_no_flag(m, SOUND_MARIO_YAHOO, MARIO_MARIO_SOUND_PLAYED);
+    play_character_sound_if_no_flag(m, CHAR_SOUND_YAHOO, MARIO_MARIO_SOUND_PLAYED);
 
     switch (perform_air_step(m, 0)) {
         case AIR_STEP_NONE:
@@ -1677,10 +1711,20 @@ s32 act_shot_from_cannon(struct MarioState *m) {
         case AIR_STEP_LANDED:
             set_mario_action(m, ACT_DIVE_SLIDE, 0);
             m->faceAngle[0] = 0;
-            set_camera_mode(m->area->camera, m->area->camera->defMode, 1);
-#ifdef VERSION_SH
-            queue_rumble_data(5, 80);
+#ifndef BETTERCAMERA
+            if (allowCameraChange) { set_camera_mode(m->area->camera, m->area->camera->defMode, 1); }
+#else
+            if (allowCameraChange) {
+                if (newcam_active == 0)
+                    set_camera_mode(m->area->camera, m->area->camera->defMode, 1);
+                else
+                {
+                    m->area->camera->mode = CAMERA_MODE_NEWCAM;
+                    gLakituState.mode = CAMERA_MODE_NEWCAM;
+                }
+            }
 #endif
+            queue_rumble_data_mario(m, 5, 80);
             break;
 
         case AIR_STEP_HIT_WALL:
@@ -1691,9 +1735,21 @@ s32 act_shot_from_cannon(struct MarioState *m) {
                 m->vel[1] = 0.0f;
             }
 
-            m->particleFlags |= PARTICLE_VERTICAL_STAR;
+            set_mario_particle_flags(m, PARTICLE_VERTICAL_STAR, FALSE);
             set_mario_action(m, ACT_BACKWARD_AIR_KB, 0);
-            set_camera_mode(m->area->camera, m->area->camera->defMode, 1);
+#ifndef BETTERCAMERA
+            if (allowCameraChange) { set_camera_mode(m->area->camera, m->area->camera->defMode, 1); }
+#else
+            if (allowCameraChange) {
+                if (newcam_active == 0)
+                    set_camera_mode(m->area->camera, m->area->camera->defMode, 1);
+                else
+                {
+                    m->area->camera->mode = CAMERA_MODE_NEWCAM;
+                    gLakituState.mode = CAMERA_MODE_NEWCAM;
+                }
+            }
+#endif
             break;
 
         case AIR_STEP_HIT_LAVA_WALL:
@@ -1710,11 +1766,10 @@ s32 act_shot_from_cannon(struct MarioState *m) {
     }
 
     if (m->vel[1] > 0.0f) {
-        m->particleFlags |= PARTICLE_DUST;
+        set_mario_particle_flags(m, PARTICLE_DUST, FALSE);
     }
-#ifdef VERSION_SH
-    reset_rumble_timers();
-#endif
+
+    reset_rumble_timers(m);
     return FALSE;
 }
 
@@ -1723,20 +1778,58 @@ s32 act_flying(struct MarioState *m) {
 
     if (m->input & INPUT_Z_PRESSED) {
         if (m->area->camera->mode == CAMERA_MODE_BEHIND_MARIO) {
-            set_camera_mode(m->area->camera, m->area->camera->defMode, 1);
+            if (m->playerIndex == 0) {
+#ifndef BETTERCAMERA
+                set_camera_mode(m->area->camera, m->area->camera->defMode, 1);
+#else
+                if (newcam_active == 0)
+                    set_camera_mode(m->area->camera, m->area->camera->defMode, 1);
+                else
+                {
+                    m->area->camera->mode = CAMERA_MODE_NEWCAM;
+                    gLakituState.mode = CAMERA_MODE_NEWCAM;
+                }
+#endif
+            }
         }
         return set_mario_action(m, ACT_GROUND_POUND, 1);
     }
 
     if (!(m->flags & MARIO_WING_CAP)) {
         if (m->area->camera->mode == CAMERA_MODE_BEHIND_MARIO) {
-            set_camera_mode(m->area->camera, m->area->camera->defMode, 1);
+            if (m->playerIndex == 0) {
+#ifndef BETTERCAMERA
+                set_camera_mode(m->area->camera, m->area->camera->defMode, 1);
+#else
+                if (newcam_active == 0)
+                    set_camera_mode(m->area->camera, m->area->camera->defMode, 1);
+                else
+                {
+                    m->area->camera->mode = CAMERA_MODE_NEWCAM;
+                    gLakituState.mode = CAMERA_MODE_NEWCAM;
+                }
+#endif
+            }
         }
         return set_mario_action(m, ACT_FREEFALL, 0);
     }
 
     if (m->area->camera->mode != CAMERA_MODE_BEHIND_MARIO) {
-        set_camera_mode(m->area->camera, CAMERA_MODE_BEHIND_MARIO, 1);
+        if (m->playerIndex == 0) {
+#ifndef BETTERCAMERA
+            set_camera_mode(m->area->camera, CAMERA_MODE_BEHIND_MARIO, 1);
+#else
+            if (newcam_active == 0) {
+                set_camera_mode(m->area->camera, CAMERA_MODE_BEHIND_MARIO, 1);
+                // note: EX sets it to the following line instead, but I have
+                //       no idea why... possibly copy/paste error?
+                //set_camera_mode(m->area->camera, m->area->camera->defMode, 1);
+            } else {
+                m->area->camera->mode = CAMERA_MODE_NEWCAM;
+                gLakituState.mode = CAMERA_MODE_NEWCAM;
+            }
+#endif
+        }
     }
 
     if (m->actionState == 0) {
@@ -1744,14 +1837,16 @@ s32 act_flying(struct MarioState *m) {
             set_mario_animation(m, MARIO_ANIM_FLY_FROM_CANNON);
         } else {
             set_mario_animation(m, MARIO_ANIM_FORWARD_SPINNING_FLIP);
-            if (m->marioObj->header.gfx.unk38.animFrame == 1) {
+            if (m->marioObj->header.gfx.animInfo.animFrame == 1) {
                 play_sound(SOUND_ACTION_SPIN, m->marioObj->header.gfx.cameraToObject);
             }
         }
 
         if (is_anim_at_end(m)) {
             if (m->actionArg == 2) {
-                load_level_init_text(0);
+                if (m == &gMarioStates[0]) {
+                    load_level_init_text(0);
+                }
                 m->actionArg = 1;
             }
 
@@ -1776,10 +1871,21 @@ s32 act_flying(struct MarioState *m) {
             set_anim_to_frame(m, 7);
 
             m->faceAngle[0] = 0;
-            set_camera_mode(m->area->camera, m->area->camera->defMode, 1);
-#ifdef VERSION_SH
-            queue_rumble_data(5, 80);
+
+            if (m->playerIndex == 0) {
+#ifndef BETTERCAMERA
+                set_camera_mode(m->area->camera, m->area->camera->defMode, 1);
+#else
+                if (newcam_active == 0)
+                    set_camera_mode(m->area->camera, m->area->camera->defMode, 1);
+                else
+                {
+                    m->area->camera->mode = CAMERA_MODE_NEWCAM;
+                    gLakituState.mode = CAMERA_MODE_NEWCAM;
+                }
 #endif
+            }
+            queue_rumble_data_mario(m, 5, 60);
             break;
 
         case AIR_STEP_HIT_WALL:
@@ -1795,9 +1901,22 @@ s32 act_flying(struct MarioState *m) {
                                                         : SOUND_ACTION_BONK,
                            m->marioObj->header.gfx.cameraToObject);
 
-                m->particleFlags |= PARTICLE_VERTICAL_STAR;
+                set_mario_particle_flags(m, PARTICLE_VERTICAL_STAR, FALSE);
                 set_mario_action(m, ACT_BACKWARD_AIR_KB, 0);
-                set_camera_mode(m->area->camera, m->area->camera->defMode, 1);
+
+                if (m->playerIndex == 0) {
+#ifndef BETTERCAMERA
+                    set_camera_mode(m->area->camera, m->area->camera->defMode, 1);
+#else
+                    if (newcam_active == 0)
+                        set_camera_mode(m->area->camera, m->area->camera->defMode, 1);
+                    else
+                    {
+                        m->area->camera->mode = CAMERA_MODE_NEWCAM;
+                        gLakituState.mode = CAMERA_MODE_NEWCAM;
+                    }
+#endif
+                }
             } else {
                 if (m->actionTimer++ == 0) {
                     play_sound(SOUND_ACTION_HIT, m->marioObj->header.gfx.cameraToObject);
@@ -1823,18 +1942,15 @@ s32 act_flying(struct MarioState *m) {
     }
 
     if (m->faceAngle[0] > 0x800 && m->forwardVel >= 48.0f) {
-        m->particleFlags |= PARTICLE_DUST;
+        set_mario_particle_flags(m, PARTICLE_DUST, FALSE);
     }
 
     if (startPitch <= 0 && m->faceAngle[0] > 0 && m->forwardVel >= 48.0f) {
         play_sound(SOUND_ACTION_FLYING_FAST, m->marioObj->header.gfx.cameraToObject);
 #ifndef VERSION_JP
-        play_sound(SOUND_MARIO_YAHOO_WAHA_YIPPEE + ((gAudioRandom % 5) << 16),
-                   m->marioObj->header.gfx.cameraToObject);
+        play_character_sound_offset(m, CHAR_SOUND_YAHOO_WAHA_YIPPEE, ((gAudioRandom % 5) << 16));
 #endif
-#ifdef VERSION_SH
-        queue_rumble_data(50, 40);
-#endif
+        queue_rumble_data_mario(m, 50, 40);
     }
 
     play_sound(SOUND_MOVING_FLYING, m->marioObj->header.gfx.cameraToObject);
@@ -1843,14 +1959,20 @@ s32 act_flying(struct MarioState *m) {
 }
 
 s32 act_riding_hoot(struct MarioState *m) {
+    if (m->usedObj == NULL || m->usedObj->behavior != smlua_override_behavior(bhvHoot)) {
+        m->usedObj = cur_obj_nearest_object_with_behavior(bhvHoot);
+        if (m->usedObj == NULL) { return FALSE; }
+        m->usedObj->heldByPlayerIndex = m->playerIndex;
+    }
+
+    if (m->usedObj == NULL) { return FALSE; }
+
     if (!(m->input & INPUT_A_DOWN) || (m->marioObj->oInteractStatus & INT_STATUS_MARIO_UNK7)) {
         m->usedObj->oInteractStatus = 0;
         m->usedObj->oHootMarioReleaseTime = gGlobalTimer;
 
-        play_sound_if_no_flag(m, SOUND_MARIO_UH, MARIO_MARIO_SOUND_PLAYED);
-#ifdef VERSION_SH
-        queue_rumble_data(4, 40);
-#endif
+        play_character_sound_if_no_flag(m, CHAR_SOUND_UH, MARIO_MARIO_SOUND_PLAYED);
+        queue_rumble_data_mario(m, 4, 40);
         return set_mario_action(m, ACT_FREEFALL, 0);
     }
 
@@ -1877,8 +1999,18 @@ s32 act_riding_hoot(struct MarioState *m) {
 s32 act_flying_triple_jump(struct MarioState *m) {
 #ifndef VERSION_JP
     if (m->input & (INPUT_B_PRESSED | INPUT_Z_PRESSED)) {
-        if (m->area->camera->mode == CAMERA_MODE_BEHIND_MARIO) {
+        if (m->playerIndex == 0 && m->area->camera->mode == CAMERA_MODE_BEHIND_MARIO) {
+#ifndef BETTERCAMERA
             set_camera_mode(m->area->camera, m->area->camera->defMode, 1);
+#else
+            if (newcam_active == 0)
+                set_camera_mode(m->area->camera, m->area->camera->defMode, 1);
+            else
+            {
+                m->area->camera->mode = CAMERA_MODE_NEWCAM;
+                gLakituState.mode = CAMERA_MODE_NEWCAM;
+            }
+#endif
         }
         if (m->input & INPUT_B_PRESSED) {
             return set_mario_action(m, ACT_DIVE, 0);
@@ -1896,30 +2028,38 @@ s32 act_flying_triple_jump(struct MarioState *m) {
     }
 #endif
 
-    play_mario_sound(m, SOUND_ACTION_TERRAIN_JUMP, SOUND_MARIO_YAHOO);
+    play_mario_sound(m, SOUND_ACTION_TERRAIN_JUMP, CHAR_SOUND_YAHOO);
     if (m->actionState == 0) {
         set_mario_animation(m, MARIO_ANIM_TRIPLE_JUMP_FLY);
 
-        if (m->marioObj->header.gfx.unk38.animFrame == 7) {
+        if (m->marioObj->header.gfx.animInfo.animFrame == 7) {
             play_sound(SOUND_ACTION_SPIN, m->marioObj->header.gfx.cameraToObject);
         }
 
         if (is_anim_past_end(m)) {
             set_mario_animation(m, MARIO_ANIM_FORWARD_SPINNING);
-#ifdef VERSION_SH
-            queue_rumble_data(8, 80);
-#endif
+            queue_rumble_data_mario(m, 8, 80);
             m->actionState = 1;
         }
     }
 
-    if (m->actionState == 1 && m->marioObj->header.gfx.unk38.animFrame == 1) {
+    if (m->actionState == 1 && m->marioObj->header.gfx.animInfo.animFrame == 1) {
         play_sound(SOUND_ACTION_SPIN, m->marioObj->header.gfx.cameraToObject);
     }
 
     if (m->vel[1] < 4.0f) {
-        if (m->area->camera->mode != CAMERA_MODE_BEHIND_MARIO) {
+        if (m->playerIndex == 0 && m->area->camera->mode != CAMERA_MODE_BEHIND_MARIO) {
+#ifndef BETTERCAMERA
             set_camera_mode(m->area->camera, CAMERA_MODE_BEHIND_MARIO, 1);
+#else
+            if (newcam_active == 0)
+                set_camera_mode(m->area->camera, m->area->camera->defMode, 1);
+            else
+            {
+                m->area->camera->mode = CAMERA_MODE_NEWCAM;
+                gLakituState.mode = CAMERA_MODE_NEWCAM;
+            }
+#endif
         }
 
         if (m->forwardVel < 32.0f) {
@@ -1929,9 +2069,11 @@ s32 act_flying_triple_jump(struct MarioState *m) {
         set_mario_action(m, ACT_FLYING, 1);
     }
 
-    if (m->actionTimer++ == 10 && m->area->camera->mode != CAMERA_MODE_BEHIND_MARIO) {
+#ifndef BETTERCAMERA
+    if (m->playerIndex == 0 && m->actionTimer++ == 10 && m->area->camera->mode != CAMERA_MODE_BEHIND_MARIO) {
         set_camera_mode(m->area->camera, CAMERA_MODE_BEHIND_MARIO, 1);
     }
+#endif
 
     update_air_without_turn(m);
 
@@ -1964,14 +2106,12 @@ s32 act_vertical_wind(struct MarioState *m) {
     s16 intendedDYaw = m->intendedYaw - m->faceAngle[1];
     f32 intendedMag = m->intendedMag / 32.0f;
 
-    play_sound_if_no_flag(m, SOUND_MARIO_HERE_WE_GO, MARIO_MARIO_SOUND_PLAYED);
+    play_character_sound_if_no_flag(m, CHAR_SOUND_HERE_WE_GO, MARIO_MARIO_SOUND_PLAYED);
     if (m->actionState == 0) {
         set_mario_animation(m, MARIO_ANIM_FORWARD_SPINNING_FLIP);
-        if (m->marioObj->header.gfx.unk38.animFrame == 1) {
+        if (m->marioObj->header.gfx.animInfo.animFrame == 1) {
             play_sound(SOUND_ACTION_SPIN, m->marioObj->header.gfx.cameraToObject);
-#ifdef VERSION_SH
-            queue_rumble_data(8, 80);
-#endif
+            queue_rumble_data_mario(m, 8, 80);
         }
 
         if (is_anim_past_end(m)) {
@@ -2007,7 +2147,7 @@ s32 act_special_triple_jump(struct MarioState *m) {
         return set_mario_action(m, ACT_GROUND_POUND, 0);
     }
 
-    play_mario_sound(m, SOUND_ACTION_TERRAIN_JUMP, SOUND_MARIO_YAHOO);
+    play_mario_sound(m, SOUND_ACTION_TERRAIN_JUMP, CHAR_SOUND_YAHOO);
 
     update_air_without_turn(m);
 
@@ -2034,7 +2174,7 @@ s32 act_special_triple_jump(struct MarioState *m) {
         set_mario_animation(m, MARIO_ANIM_GENERAL_FALL);
     }
 
-    m->particleFlags |= PARTICLE_SPARKLES;
+    set_mario_particle_flags(m, PARTICLE_SPARKLES, FALSE);
     return FALSE;
 }
 
@@ -2064,55 +2204,61 @@ s32 mario_execute_airborne_action(struct MarioState *m) {
 
     play_far_fall_sound(m);
 
-    /* clang-format off */
-    switch (m->action) {
-        case ACT_JUMP:                 cancel = act_jump(m);                 break;
-        case ACT_DOUBLE_JUMP:          cancel = act_double_jump(m);          break;
-        case ACT_FREEFALL:             cancel = act_freefall(m);             break;
-        case ACT_HOLD_JUMP:            cancel = act_hold_jump(m);            break;
-        case ACT_HOLD_FREEFALL:        cancel = act_hold_freefall(m);        break;
-        case ACT_SIDE_FLIP:            cancel = act_side_flip(m);            break;
-        case ACT_WALL_KICK_AIR:        cancel = act_wall_kick_air(m);        break;
-        case ACT_TWIRLING:             cancel = act_twirling(m);             break;
-        case ACT_WATER_JUMP:           cancel = act_water_jump(m);           break;
-        case ACT_HOLD_WATER_JUMP:      cancel = act_hold_water_jump(m);      break;
-        case ACT_STEEP_JUMP:           cancel = act_steep_jump(m);           break;
-        case ACT_BURNING_JUMP:         cancel = act_burning_jump(m);         break;
-        case ACT_BURNING_FALL:         cancel = act_burning_fall(m);         break;
-        case ACT_TRIPLE_JUMP:          cancel = act_triple_jump(m);          break;
-        case ACT_BACKFLIP:             cancel = act_backflip(m);             break;
-        case ACT_LONG_JUMP:            cancel = act_long_jump(m);            break;
-        case ACT_RIDING_SHELL_JUMP:
-        case ACT_RIDING_SHELL_FALL:    cancel = act_riding_shell_air(m);     break;
-        case ACT_DIVE:                 cancel = act_dive(m);                 break;
-        case ACT_AIR_THROW:            cancel = act_air_throw(m);            break;
-        case ACT_BACKWARD_AIR_KB:      cancel = act_backward_air_kb(m);      break;
-        case ACT_FORWARD_AIR_KB:       cancel = act_forward_air_kb(m);       break;
-        case ACT_HARD_FORWARD_AIR_KB:  cancel = act_hard_forward_air_kb(m);  break;
-        case ACT_HARD_BACKWARD_AIR_KB: cancel = act_hard_backward_air_kb(m); break;
-        case ACT_SOFT_BONK:            cancel = act_soft_bonk(m);            break;
-        case ACT_AIR_HIT_WALL:         cancel = act_air_hit_wall(m);         break;
-        case ACT_FORWARD_ROLLOUT:      cancel = act_forward_rollout(m);      break;
-        case ACT_SHOT_FROM_CANNON:     cancel = act_shot_from_cannon(m);     break;
-        case ACT_BUTT_SLIDE_AIR:       cancel = act_butt_slide_air(m);       break;
-        case ACT_HOLD_BUTT_SLIDE_AIR:  cancel = act_hold_butt_slide_air(m);  break;
-        case ACT_LAVA_BOOST:           cancel = act_lava_boost(m);           break;
-        case ACT_GETTING_BLOWN:        cancel = act_getting_blown(m);        break;
-        case ACT_BACKWARD_ROLLOUT:     cancel = act_backward_rollout(m);     break;
-        case ACT_CRAZY_BOX_BOUNCE:     cancel = act_crazy_box_bounce(m);     break;
-        case ACT_SPECIAL_TRIPLE_JUMP:  cancel = act_special_triple_jump(m);  break;
-        case ACT_GROUND_POUND:         cancel = act_ground_pound(m);         break;
-        case ACT_THROWN_FORWARD:       cancel = act_thrown_forward(m);       break;
-        case ACT_THROWN_BACKWARD:      cancel = act_thrown_backward(m);      break;
-        case ACT_FLYING_TRIPLE_JUMP:   cancel = act_flying_triple_jump(m);   break;
-        case ACT_SLIDE_KICK:           cancel = act_slide_kick(m);           break;
-        case ACT_JUMP_KICK:            cancel = act_jump_kick(m);            break;
-        case ACT_FLYING:               cancel = act_flying(m);               break;
-        case ACT_RIDING_HOOT:          cancel = act_riding_hoot(m);          break;
-        case ACT_TOP_OF_POLE_JUMP:     cancel = act_top_of_pole_jump(m);     break;
-        case ACT_VERTICAL_WIND:        cancel = act_vertical_wind(m);        break;
+    if (!smlua_call_action_hook(ACTION_HOOK_EVERY_FRAME, m, (s32*)&cancel)) {
+        /* clang-format off */
+        switch (m->action) {
+            case ACT_JUMP:                 cancel = act_jump(m);                 break;
+            case ACT_DOUBLE_JUMP:          cancel = act_double_jump(m);          break;
+            case ACT_FREEFALL:             cancel = act_freefall(m);             break;
+            case ACT_HOLD_JUMP:            cancel = act_hold_jump(m);            break;
+            case ACT_HOLD_FREEFALL:        cancel = act_hold_freefall(m);        break;
+            case ACT_SIDE_FLIP:            cancel = act_side_flip(m);            break;
+            case ACT_WALL_KICK_AIR:        cancel = act_wall_kick_air(m);        break;
+            case ACT_TWIRLING:             cancel = act_twirling(m);             break;
+            case ACT_WATER_JUMP:           cancel = act_water_jump(m);           break;
+            case ACT_HOLD_WATER_JUMP:      cancel = act_hold_water_jump(m);      break;
+            case ACT_STEEP_JUMP:           cancel = act_steep_jump(m);           break;
+            case ACT_BURNING_JUMP:         cancel = act_burning_jump(m);         break;
+            case ACT_BURNING_FALL:         cancel = act_burning_fall(m);         break;
+            case ACT_TRIPLE_JUMP:          cancel = act_triple_jump(m);          break;
+            case ACT_BACKFLIP:             cancel = act_backflip(m);             break;
+            case ACT_LONG_JUMP:            cancel = act_long_jump(m);            break;
+            case ACT_RIDING_SHELL_JUMP:
+            case ACT_RIDING_SHELL_FALL:    cancel = act_riding_shell_air(m);     break;
+            case ACT_DIVE:                 cancel = act_dive(m);                 break;
+            case ACT_AIR_THROW:            cancel = act_air_throw(m);            break;
+            case ACT_BACKWARD_AIR_KB:      cancel = act_backward_air_kb(m);      break;
+            case ACT_FORWARD_AIR_KB:       cancel = act_forward_air_kb(m);       break;
+            case ACT_HARD_FORWARD_AIR_KB:  cancel = act_hard_forward_air_kb(m);  break;
+            case ACT_HARD_BACKWARD_AIR_KB: cancel = act_hard_backward_air_kb(m); break;
+            case ACT_SOFT_BONK:            cancel = act_soft_bonk(m);            break;
+            case ACT_AIR_HIT_WALL:         cancel = act_air_hit_wall(m);         break;
+            case ACT_FORWARD_ROLLOUT:      cancel = act_forward_rollout(m);      break;
+            case ACT_SHOT_FROM_CANNON:     cancel = act_shot_from_cannon(m);     break;
+            case ACT_BUTT_SLIDE_AIR:       cancel = act_butt_slide_air(m);       break;
+            case ACT_HOLD_BUTT_SLIDE_AIR:  cancel = act_hold_butt_slide_air(m);  break;
+            case ACT_LAVA_BOOST:           cancel = act_lava_boost(m);           break;
+            case ACT_GETTING_BLOWN:        cancel = act_getting_blown(m);        break;
+            case ACT_BACKWARD_ROLLOUT:     cancel = act_backward_rollout(m);     break;
+            case ACT_CRAZY_BOX_BOUNCE:     cancel = act_crazy_box_bounce(m);     break;
+            case ACT_SPECIAL_TRIPLE_JUMP:  cancel = act_special_triple_jump(m);  break;
+            case ACT_GROUND_POUND:         cancel = act_ground_pound(m);         break;
+            case ACT_THROWN_FORWARD:       cancel = act_thrown_forward(m);       break;
+            case ACT_THROWN_BACKWARD:      cancel = act_thrown_backward(m);      break;
+            case ACT_FLYING_TRIPLE_JUMP:   cancel = act_flying_triple_jump(m);   break;
+            case ACT_SLIDE_KICK:           cancel = act_slide_kick(m);           break;
+            case ACT_JUMP_KICK:            cancel = act_jump_kick(m);            break;
+            case ACT_FLYING:               cancel = act_flying(m);               break;
+            case ACT_RIDING_HOOT:          cancel = act_riding_hoot(m);          break;
+            case ACT_TOP_OF_POLE_JUMP:     cancel = act_top_of_pole_jump(m);     break;
+            case ACT_VERTICAL_WIND:        cancel = act_vertical_wind(m);        break;
+            default:
+                LOG_ERROR("Attempted to execute unimplemented action '%04X'", m->action);
+                set_mario_action(m, ACT_FREEFALL, 0);
+                return false;
+        }
+        /* clang-format on */
     }
-    /* clang-format on */
 
     return cancel;
 }

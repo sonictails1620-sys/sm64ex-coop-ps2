@@ -10,6 +10,9 @@
 #include "engine/behavior_script.h"
 #include "audio/external.h"
 #include "textures.h"
+#include "game/rendering_graph_node.h"
+#include "pc/utils/misc.h"
+#include "game/hardcoded.h"
 
 /**
  * This file implements environment effects that are not snow:
@@ -34,6 +37,29 @@ Vtx_t gBubbleTempVtx[3] = {
     { { 0, 0, 0 }, 0, { 522, -568 }, { 0xFF, 0xFF, 0xFF, 0xFF } },
     { { 0, 0, 0 }, 0, { -498, 964 }, { 0xFF, 0xFF, 0xFF, 0xFF } },
 };
+
+Gfx *envfx_update_bubble_particles_internal(s32 mode, UNUSED Vec3s marioPos, Vec3s camFrom, Vec3s camTo, u8 interpolated);
+
+static s32 sBubbleGfxMode;
+static Gfx* sBubbleGfxPos;
+static Vtx* sBubbleInternalGfxPos[65 / 5];
+static Vec3s sBubbleGfxCamFrom;
+static Vec3s sBubbleGfxCamTo;
+
+void patch_bubble_particles_before(void) {
+    if (sBubbleGfxPos) {
+        for (s32 i = 0; i < sBubbleParticleMaxCount; i++) {
+            vec3s_set((gEnvFxBuffer + i)->prevPos, (gEnvFxBuffer + i)->xPos, (gEnvFxBuffer + i)->yPos, (gEnvFxBuffer + i)->zPos);
+        }
+        sBubbleGfxPos = NULL;
+    }
+}
+
+void patch_bubble_particles_interpolated(UNUSED f32 delta) {
+    if (sBubbleGfxPos) {
+        envfx_update_bubble_particles_internal(sBubbleGfxMode, NULL, sBubbleGfxCamFrom, sBubbleGfxCamTo, true);
+    }
+}
 
 /**
  * Check whether the particle with the given index is
@@ -88,6 +114,7 @@ void envfx_update_flower(Vec3s centerPos) {
                                                                   (gEnvFxBuffer + i)->zPos, &floorGeo);
             (gEnvFxBuffer + i)->isAlive = 1;
             (gEnvFxBuffer + i)->animFrame = random_float() * 5.0f;
+            vec3s_set((gEnvFxBuffer + i)->prevPos, (gEnvFxBuffer + i)->xPos, (gEnvFxBuffer + i)->yPos, (gEnvFxBuffer + i)->zPos);
         } else if ((timer & 0x03) == 0) {
             (gEnvFxBuffer + i)->animFrame += 1;
             if ((gEnvFxBuffer + i)->animFrame > 5) {
@@ -132,17 +159,16 @@ void envfx_set_lava_bubble_position(s32 index, Vec3s centerPos) {
         (gEnvFxBuffer + index)->zPos = -16000 - (gEnvFxBuffer + index)->zPos;
     }
 
-    floorY =
-        find_floor((gEnvFxBuffer + index)->xPos, centerY + 500, (gEnvFxBuffer + index)->zPos, &surface);
+    floorY = find_floor((gEnvFxBuffer + index)->xPos, centerY + 500, (gEnvFxBuffer + index)->zPos, &surface);
     if (surface == NULL) {
-        (gEnvFxBuffer + index)->yPos = -10000;
+        (gEnvFxBuffer + index)->yPos = gLevelValues.floorLowerLimitMisc;
         return;
     }
 
     if (surface->type == SURFACE_BURNING) {
         (gEnvFxBuffer + index)->yPos = floorY;
     } else {
-        (gEnvFxBuffer + index)->yPos = -10000;
+        (gEnvFxBuffer + index)->yPos = gLevelValues.floorLowerLimitMisc;
     }
 }
 
@@ -163,6 +189,7 @@ void envfx_update_lava(Vec3s centerPos) {
     for (i = 0; i < sBubbleParticleMaxCount; i++) {
         if ((gEnvFxBuffer + i)->isAlive == 0) {
             envfx_set_lava_bubble_position(i, centerPos);
+            vec3s_set((gEnvFxBuffer + i)->prevPos, (gEnvFxBuffer + i)->xPos, (gEnvFxBuffer + i)->yPos, (gEnvFxBuffer + i)->zPos);
             (gEnvFxBuffer + i)->isAlive = 1;
         } else if ((timer & 0x01) == 0) {
             (gEnvFxBuffer + i)->animFrame += 1;
@@ -174,7 +201,7 @@ void envfx_update_lava(Vec3s centerPos) {
     }
 
     if ((chance = (s32)(random_float() * 16.0f)) == 8) {
-        play_sound(SOUND_GENERAL_QUIET_BUBBLE2, gDefaultSoundArgs);
+        play_sound(SOUND_GENERAL_QUIET_BUBBLE2, gGlobalSoundSource);
     }
 }
 
@@ -241,10 +268,14 @@ void envfx_update_whirlpool(void) {
             (gEnvFxBuffer + i)->yPos = (i + gEnvFxBuffer)->bubbleY;
             (gEnvFxBuffer + i)->unusedBubbleVar = 0;
             (gEnvFxBuffer + i)->isAlive = 1;
+            (gEnvFxBuffer + i)->spawnTimestamp = gGlobalTimer;
+            vec3s_set((gEnvFxBuffer + i)->prevPos, (gEnvFxBuffer + i)->xPos, (gEnvFxBuffer + i)->yPos, (gEnvFxBuffer + i)->zPos);
 
             envfx_rotate_around_whirlpool(&(gEnvFxBuffer + i)->xPos, &(gEnvFxBuffer + i)->yPos,
                                           &(gEnvFxBuffer + i)->zPos);
-        } else {
+        }
+
+        if ((gEnvFxBuffer + i)->isAlive != 0) {
             (gEnvFxBuffer + i)->angleAndDist[1] -= 40;
             (gEnvFxBuffer + i)->angleAndDist[0] +=
                 (s16)(3000 - (gEnvFxBuffer + i)->angleAndDist[1] * 2) + 0x400;
@@ -291,14 +322,11 @@ void envfx_update_jetstream(void) {
         if ((gEnvFxBuffer + i)->isAlive == 0) {
             (gEnvFxBuffer + i)->angleAndDist[1] = random_float() * 300.0f;
             (gEnvFxBuffer + i)->angleAndDist[0] = random_u16();
-            (gEnvFxBuffer + i)->xPos =
-                gEnvFxBubbleConfig[ENVFX_STATE_SRC_X]
-                + sins((gEnvFxBuffer + i)->angleAndDist[0]) * (gEnvFxBuffer + i)->angleAndDist[1];
-            (gEnvFxBuffer + i)->zPos =
-                gEnvFxBubbleConfig[ENVFX_STATE_SRC_Z]
-                + coss((gEnvFxBuffer + i)->angleAndDist[0]) * (gEnvFxBuffer + i)->angleAndDist[1];
-            (gEnvFxBuffer + i)->yPos =
-                gEnvFxBubbleConfig[ENVFX_STATE_SRC_Y] + (random_float() * 400.0f - 200.0f);
+            (gEnvFxBuffer + i)->xPos = gEnvFxBubbleConfig[ENVFX_STATE_SRC_X] + sins((gEnvFxBuffer + i)->angleAndDist[0]) * (gEnvFxBuffer + i)->angleAndDist[1];
+            (gEnvFxBuffer + i)->zPos = gEnvFxBubbleConfig[ENVFX_STATE_SRC_Z] + coss((gEnvFxBuffer + i)->angleAndDist[0]) * (gEnvFxBuffer + i)->angleAndDist[1];
+            (gEnvFxBuffer + i)->yPos = gEnvFxBubbleConfig[ENVFX_STATE_SRC_Y] + (random_float() * 400.0f - 200.0f);
+            (gEnvFxBuffer + i)->spawnTimestamp = gGlobalTimer;
+            vec3s_set((gEnvFxBuffer + i)->prevPos, (gEnvFxBuffer + i)->xPos, (gEnvFxBuffer + i)->yPos, (gEnvFxBuffer + i)->zPos);
         } else {
             (gEnvFxBuffer + i)->angleAndDist[1] += 10;
             (gEnvFxBuffer + i)->xPos += sins((gEnvFxBuffer + i)->angleAndDist[0]) * 10.0f;
@@ -347,17 +375,12 @@ s32 envfx_init_bubble(s32 mode) {
     bzero(gEnvFxBuffer, sBubbleParticleCount * sizeof(struct EnvFxParticle));
     bzero(gEnvFxBubbleConfig, sizeof(gEnvFxBubbleConfig));
 
-    if (mode == ENVFX_LAVA_BUBBLES) {
-        //! Dead code
-        if (0) {
-        }
-
-        for (i = 0; i < sBubbleParticleCount; i++) {
-            (gEnvFxBuffer + i)->animFrame = random_float() * 7.0f;
-        }
-
-        if (0) {
-        }
+    switch (mode) {
+        case ENVFX_LAVA_BUBBLES:
+            for (i = 0; i < sBubbleParticleCount; i++) {
+                (gEnvFxBuffer + i)->animFrame = random_float() * 7.0f;
+            }
+            break;
     }
 
     gEnvFxMode = mode;
@@ -369,31 +392,31 @@ s32 envfx_init_bubble(s32 mode) {
  * Also sets the given vertices to the correct shape for each mode,
  * though they are not being rotated yet.
  */
-void envfx_bubbles_update_switch(s32 mode, Vec3s camTo, Vec3s vertex1, Vec3s vertex2, Vec3s vertex3) {
+void envfx_bubbles_update_switch(s32 mode, Vec3s camTo, Vec3s vertex1, Vec3s vertex2, Vec3s vertex3, u8 interpolated) {
     switch (mode) {
         case ENVFX_FLOWERS:
-            envfx_update_flower(camTo);
+            if (!interpolated) { envfx_update_flower(camTo); }
             vertex1[0] = 50;  vertex1[1] = 0;  vertex1[2] = 0;
             vertex2[0] = 0;   vertex2[1] = 75; vertex2[2] = 0;
             vertex3[0] = -50; vertex3[1] = 0;  vertex3[2] = 0;
             break;
 
         case ENVFX_LAVA_BUBBLES:
-            envfx_update_lava(camTo);
+            if (!interpolated) { envfx_update_lava(camTo); }
             vertex1[0] = 100;  vertex1[1] = 0;   vertex1[2] = 0;
             vertex2[0] = 0;    vertex2[1] = 150; vertex2[2] = 0;
             vertex3[0] = -100; vertex3[1] = 0;   vertex3[2] = 0;
             break;
 
         case ENVFX_WHIRLPOOL_BUBBLES:
-            envfx_update_whirlpool();
+            if (!interpolated) { envfx_update_whirlpool(); }
             vertex1[0] = 40;  vertex1[1] = 0;  vertex1[2] = 0;
             vertex2[0] = 0;   vertex2[1] = 60; vertex2[2] = 0;
             vertex3[0] = -40; vertex3[1] = 0;  vertex3[2] = 0;
             break;
 
         case ENVFX_JETSTREAM_BUBBLES:
-            envfx_update_jetstream();
+            if (!interpolated) { envfx_update_jetstream(); }
             vertex1[0] = 40;  vertex1[1] = 0;  vertex1[2] = 0;
             vertex2[0] = 0;   vertex2[1] = 60; vertex2[2] = 0;
             vertex3[0] = -40; vertex3[1] = 0;  vertex3[2] = 0;
@@ -405,16 +428,17 @@ void envfx_bubbles_update_switch(s32 mode, Vec3s camTo, Vec3s vertex1, Vec3s ver
  * Append 15 vertices to 'gfx', which is enough for 5 bubbles starting at
  * 'index'. The 3 input vertices represent the rotated triangle around (0,0,0)
  * that will be translated to bubble positions to draw the bubble image
- *
- * TODO: (Scrub C)
  */
 void append_bubble_vertex_buffer(Gfx *gfx, s32 index, Vec3s vertex1, Vec3s vertex2, Vec3s vertex3,
-                                 Vtx *template) {
+                                 Vtx *template, u8 interpolated) {
     s32 i = 0;
-    Vtx *vertBuf = alloc_display_list(15 * sizeof(Vtx));
-#ifdef VERSION_EU
-    Vtx *p;
-#endif
+    Vtx *vertBuf;
+    if (interpolated) {
+        vertBuf = sBubbleInternalGfxPos[index/5];
+    } else {
+        vertBuf = alloc_display_list(15 * sizeof(Vtx));
+        sBubbleInternalGfxPos[index/5] = vertBuf;
+    }
 
     if (vertBuf == NULL) {
         return;
@@ -422,43 +446,37 @@ void append_bubble_vertex_buffer(Gfx *gfx, s32 index, Vec3s vertex1, Vec3s verte
 
     for (i = 0; i < 15; i += 3) {
         vertBuf[i] = template[0];
-#ifdef VERSION_EU
-        p = vertBuf;
-        p += i;
-        p[0].v.ob[0] = gEnvFxBuffer[index + i / 3].xPos + vertex1[0];
-        p[0].v.ob[1] = gEnvFxBuffer[index + i / 3].yPos + vertex1[1];
-        p[0].v.ob[2] = gEnvFxBuffer[index + i / 3].zPos + vertex1[2];
-#else
-        vertBuf[i].v.ob[0] = gEnvFxBuffer[index + i / 3].xPos + vertex1[0];
-        vertBuf[i].v.ob[1] = gEnvFxBuffer[index + i / 3].yPos + vertex1[1];
-        vertBuf[i].v.ob[2] = gEnvFxBuffer[index + i / 3].zPos + vertex1[2];
-#endif
+
+        s32 xPos;
+        s32 yPos;
+        s32 zPos;
+        s32 particleIndex = (index + i / 3);
+        struct EnvFxParticle* particle = (gEnvFxBuffer + particleIndex);
+
+        if (interpolated) {
+            extern f32 gRenderingDelta;
+            xPos = delta_interpolate_s32(particle->prevPos[0], particle->xPos, gRenderingDelta);
+            yPos = delta_interpolate_s32(particle->prevPos[1], particle->yPos, gRenderingDelta);
+            zPos = delta_interpolate_s32(particle->prevPos[2], particle->zPos, gRenderingDelta);
+        } else {
+            xPos = particle->prevPos[0];
+            yPos = particle->prevPos[1];
+            zPos = particle->prevPos[2];
+        }
+
+        (vertBuf + i)->v.ob[0] = xPos + vertex1[0];
+        (vertBuf + i)->v.ob[1] = yPos + vertex1[1];
+        (vertBuf + i)->v.ob[2] = zPos + vertex1[2];
 
         vertBuf[i + 1] = template[1];
-#ifdef VERSION_EU
-        p = vertBuf;
-        p += i;
-        p[1].v.ob[0] = gEnvFxBuffer[index + i / 3].xPos + vertex2[0];
-        p[1].v.ob[1] = gEnvFxBuffer[index + i / 3].yPos + vertex2[1];
-        p[1].v.ob[2] = gEnvFxBuffer[index + i / 3].zPos + vertex2[2];
-#else
-        vertBuf[i + 1].v.ob[0] = gEnvFxBuffer[index + i / 3].xPos + vertex2[0];
-        vertBuf[i + 1].v.ob[1] = gEnvFxBuffer[index + i / 3].yPos + vertex2[1];
-        vertBuf[i + 1].v.ob[2] = gEnvFxBuffer[index + i / 3].zPos + vertex2[2];
-#endif
+        (vertBuf + i + 1)->v.ob[0] = xPos + vertex2[0];
+        (vertBuf + i + 1)->v.ob[1] = yPos + vertex2[1];
+        (vertBuf + i + 1)->v.ob[2] = zPos + vertex2[2];
 
         vertBuf[i + 2] = template[2];
-#ifdef VERSION_EU
-        p = vertBuf;
-        p += i;
-        p[2].v.ob[0] = gEnvFxBuffer[index + i / 3].xPos + vertex3[0];
-        p[2].v.ob[1] = gEnvFxBuffer[index + i / 3].yPos + vertex3[1];
-        p[2].v.ob[2] = gEnvFxBuffer[index + i / 3].zPos + vertex3[2];
-#else
-        vertBuf[i + 2].v.ob[0] = gEnvFxBuffer[index + i / 3].xPos + vertex3[0];
-        vertBuf[i + 2].v.ob[1] = gEnvFxBuffer[index + i / 3].yPos + vertex3[1];
-        vertBuf[i + 2].v.ob[2] = gEnvFxBuffer[index + i / 3].zPos + vertex3[2];
-#endif
+        (vertBuf + i + 2)->v.ob[0] = xPos + vertex3[0];
+        (vertBuf + i + 2)->v.ob[1] = yPos + vertex3[1];
+        (vertBuf + i + 2)->v.ob[2] = zPos + vertex3[2];
     }
 
     gSPVertex(gfx, VIRTUAL_TO_PHYSICAL(vertBuf), 15, 0);
@@ -495,22 +513,25 @@ void envfx_set_bubble_texture(s32 mode, s16 index) {
     gSPDisplayList(sGfxCursor++, &tiny_bubble_dl_0B006D68);
 }
 
-/**
- * Updates the bubble particle positions, then generates and returns a display
- * list drawing them.
- */
-Gfx *envfx_update_bubble_particles(s32 mode, UNUSED Vec3s marioPos, Vec3s camFrom, Vec3s camTo) {
+Gfx *envfx_update_bubble_particles_internal(s32 mode, UNUSED Vec3s marioPos, Vec3s camFrom, Vec3s camTo, u8 interpolated) {
     s32 i;
     s16 radius, pitch, yaw;
 
-    Vec3s vertex1;
-    Vec3s vertex2;
-    Vec3s vertex3;
+    Vec3s vertex1 = { 0 };
+    Vec3s vertex2 = { 0 };
+    Vec3s vertex3 = { 0 };
 
     Gfx *gfxStart;
+    if (interpolated) {
+        gfxStart = sBubbleGfxPos;
+    } else {
+        gfxStart = alloc_display_list(((sBubbleParticleMaxCount / 5) * 10 + sBubbleParticleMaxCount + 3) * sizeof(Gfx));
+        sBubbleGfxPos = gfxStart;
+        sBubbleGfxMode = mode;
+        vec3s_copy(sBubbleGfxCamFrom, camFrom);
+        vec3s_copy(sBubbleGfxCamTo, camTo);
+    }
 
-    gfxStart = alloc_display_list(((sBubbleParticleMaxCount / 5) * 10 + sBubbleParticleMaxCount + 3)
-                                  * sizeof(Gfx));
     if (gfxStart == NULL) {
         return NULL;
     }
@@ -518,7 +539,7 @@ Gfx *envfx_update_bubble_particles(s32 mode, UNUSED Vec3s marioPos, Vec3s camFro
     sGfxCursor = gfxStart;
 
     orbit_from_positions(camTo, camFrom, &radius, &pitch, &yaw);
-    envfx_bubbles_update_switch(mode, camTo, vertex1, vertex2, vertex3);
+    envfx_bubbles_update_switch(mode, camTo, vertex1, vertex2, vertex3, interpolated);
     rotate_triangle_vertices(vertex1, vertex2, vertex3, pitch, yaw);
 
     gSPDisplayList(sGfxCursor++, &tiny_bubble_dl_0B006D38);
@@ -526,7 +547,7 @@ Gfx *envfx_update_bubble_particles(s32 mode, UNUSED Vec3s marioPos, Vec3s camFro
     for (i = 0; i < sBubbleParticleMaxCount; i += 5) {
         gDPPipeSync(sGfxCursor++);
         envfx_set_bubble_texture(mode, i);
-        append_bubble_vertex_buffer(sGfxCursor++, i, vertex1, vertex2, vertex3, (Vtx *) gBubbleTempVtx);
+        append_bubble_vertex_buffer(sGfxCursor++, i, vertex1, vertex2, vertex3, (Vtx *) gBubbleTempVtx, interpolated);
         gSP1Triangle(sGfxCursor++, 0, 1, 2, 0);
         gSP1Triangle(sGfxCursor++, 3, 4, 5, 0);
         gSP1Triangle(sGfxCursor++, 6, 7, 8, 0);
@@ -538,6 +559,14 @@ Gfx *envfx_update_bubble_particles(s32 mode, UNUSED Vec3s marioPos, Vec3s camFro
     gSPEndDisplayList(sGfxCursor++);
 
     return gfxStart;
+}
+
+/**
+ * Updates the bubble particle positions, then generates and returns a display
+ * list drawing them.
+ */
+Gfx *envfx_update_bubble_particles(s32 mode, UNUSED Vec3s marioPos, Vec3s camFrom, Vec3s camTo) {
+    return envfx_update_bubble_particles_internal(mode,marioPos, camFrom, camTo, false);
 }
 
 /**

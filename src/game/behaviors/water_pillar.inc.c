@@ -1,12 +1,13 @@
 // water_pillar.c.inc
 
 void water_level_pillar_undrained(void) {
-    struct Object *sp1C;
+    struct Object *otherWaterPillar;
     switch (o->oAction) {
         case 0:
             if (cur_obj_is_mario_ground_pounding_platform()) {
                 o->oAction++;
                 spawn_mist_particles();
+                network_send_object(o);
             }
             break;
         case 1:
@@ -16,16 +17,16 @@ void water_level_pillar_undrained(void) {
                 o->oAction++;
             break;
         case 2:
-            sp1C = cur_obj_nearest_object_with_behavior(bhvWaterLevelPillar);
-            if (sp1C != NULL) {
-                if (sp1C->oAction < 2)
+            otherWaterPillar = cur_obj_nearest_object_with_behavior(bhvWaterLevelPillar);
+            if (otherWaterPillar != NULL) {
+                if (otherWaterPillar->oAction < 2)
                     o->oAction++;
             }
             break;
         case 3:
-            sp1C = cur_obj_nearest_object_with_behavior(bhvWaterLevelPillar);
-            if (sp1C != NULL) {
-                if (sp1C->oAction > 1) {
+            otherWaterPillar = cur_obj_nearest_object_with_behavior(bhvWaterLevelPillar);
+            if (otherWaterPillar != NULL) {
+                if (otherWaterPillar->oAction > 1) {
                     o->oAction++;
 
                     save_file_set_flags(SAVE_FLAG_MOAT_DRAINED);
@@ -40,9 +41,7 @@ void water_level_pillar_undrained(void) {
                     (s32) approach_f32_symmetric(gEnvironmentLevels[2], -2450.0f, 5.0f);
                 gEnvironmentLevels[0] =
                     (s32) approach_f32_symmetric(gEnvironmentLevels[0], -2450.0f, 5.0f);
-#ifdef VERSION_SH
-                reset_rumble_timers_2(2);
-#endif
+                reset_rumble_timers_2(&gMarioStates[0], 2);
             } else
                 o->oAction++;
             break;
@@ -59,13 +58,26 @@ void water_level_pillar_drained(void) {
     }
 }
 
+static u8 bhv_water_level_pillar_ignore_if_true(void) {
+    return (o->oWaterLevelPillarDrained) || (o->oAction != 0);
+}
+
 void bhv_water_level_pillar_init(void) {
     if (save_file_get_flags() & SAVE_FLAG_MOAT_DRAINED)
-        o->oWaterLevelPillarUnkF8 = 1;
+        o->oWaterLevelPillarDrained = 1;
+
+    struct SyncObject* so = sync_object_init(o, SYNC_DISTANCE_ONLY_EVENTS);
+    if (so) {
+        so->ignore_if_true = bhv_water_level_pillar_ignore_if_true;
+        sync_object_init_field(o, &o->oAction);
+        sync_object_init_field(o, &o->oPrevAction);
+        sync_object_init_field(o, &o->oTimer);
+        sync_object_init_field(o, &o->oWaterLevelPillarDrained);
+    }
 }
 
 void bhv_water_level_pillar_loop(void) {
-    if (o->oWaterLevelPillarUnkF8)
+    if (o->oWaterLevelPillarDrained)
         water_level_pillar_drained();
     else
         water_level_pillar_undrained();

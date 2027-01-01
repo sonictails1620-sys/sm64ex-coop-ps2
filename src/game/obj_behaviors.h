@@ -127,6 +127,7 @@ void celeb_star_act_face_camera(void);
 void bhv_celebration_star_loop(void);
 void bhv_celebration_star_sparkle_loop(void);
 void bhv_star_key_collection_puff_spawner_loop(void);
+void bhv_lll_drawbridge_spawner_init(void);
 void bhv_lll_drawbridge_spawner_loop(void);
 void bhv_lll_drawbridge_loop(void);
 void bhv_small_bomp_init(void);
@@ -160,6 +161,14 @@ void bhv_free_bowling_ball_roll_loop(void); /* likely unused */
 void bhv_free_bowling_ball_loop(void); /* likely unused */
 void bhv_rr_cruiser_wing_init(void);
 void bhv_rr_cruiser_wing_loop(void);
-void spawn_default_star(f32 sp20, f32 sp24, f32 sp28);
-
+struct Object* spawn_default_star(f32 sp20, f32 sp24, f32 sp28);
+u8 is_player_active(struct MarioState* m);
+u8 is_other_player_active(void);
+u8 is_player_in_local_area(struct MarioState* m);
+struct MarioState* nearest_mario_state_to_object(struct Object* obj);
+struct Object* nearest_player_to_object(struct Object* obj);
+struct MarioState *nearest_interacting_mario_state_to_object(struct Object *obj);
+struct Object *nearest_interacting_player_to_object(struct Object *obj);
+u8 is_nearest_mario_state_to_object(struct MarioState* m, struct Object* obj);
+u8 is_nearest_player_to_object(struct Object* m, struct Object* obj);
 #endif // OBJ_BEHAVIORS_H

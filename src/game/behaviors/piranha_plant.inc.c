@@ -22,8 +22,11 @@ void piranha_plant_act_idle(void) {
     cur_obj_scale(1);
 #endif
 
-    if (o->oDistanceToMario < 1200.0f) {
+    struct Object* player = nearest_player_to_object(o);
+    s32 distanceToPlayer = dist_between_objects(o, player);
+    if (distanceToPlayer < 1200.0f) {
         o->oAction = PIRANHA_PLANT_ACT_SLEEPING;
+        if (sync_object_is_owned_locally(o->oSyncID)) { network_send_object(o); }
     }
 }
 
@@ -87,11 +90,14 @@ void piranha_plant_act_sleeping(void) {
     o->oDamageOrCoinValue = 3;
 #endif
 
-    if (o->oDistanceToMario < 400.0f) {
+    struct Object* player = nearest_player_to_object(o);
+    s32 distanceToPlayer = dist_between_objects(o, player);
+    if (distanceToPlayer < 400.0f) {
         if (mario_moving_fast_enough_to_make_piranha_plant_bite()) {
             o->oAction = PIRANHA_PLANT_ACT_WOKEN_UP;
+            if (sync_object_is_owned_locally(o->oSyncID)) { network_send_object(o); }
         }
-    } else if (o->oDistanceToMario < 1000.0f) {
+    } else if (distanceToPlayer < 1000.0f) {
         play_secondary_music(SEQ_EVENT_PIRANHA_PLANT, 0, 255, 1000);
         o->oPiranhaPlantSleepMusicState = PIRANHA_PLANT_SLEEP_MUSIC_PLAYING;
     } else if (o->oPiranhaPlantSleepMusicState == PIRANHA_PLANT_SLEEP_MUSIC_PLAYING) {
@@ -117,9 +123,12 @@ void piranha_plant_act_woken_up(void) {
     if (o->oTimer == 0)
         func_80321080(50);
 
-    if (piranha_plant_check_interactions() == 0)
-        if (o->oTimer > 10)
+    if (piranha_plant_check_interactions() == 0) {
+        if (o->oTimer > 10) {
             o->oAction = PIRANHA_PLANT_ACT_BITING;
+            if (sync_object_is_owned_locally(o->oSyncID)) { network_send_object(o); }
+        }
+    }
 }
 
 #if BUGFIX_PIRANHA_PLANT_STATE_RESET
@@ -153,8 +162,10 @@ void piranha_plant_attacked(void) {
     cur_obj_become_intangible();
     cur_obj_init_animation_with_sound(2);
     o->oInteractStatus = 0;
-    if (cur_obj_check_if_near_animation_end())
+    if (cur_obj_check_if_near_animation_end()) {
         o->oAction = PIRANHA_PLANT_ACT_SHRINK_AND_DIE;
+        if (sync_object_is_owned_locally(o->oSyncID)) { network_send_object(o); }
+    }
 #if BUGFIX_PIRANHA_PLANT_STATE_RESET
     piranha_plant_reset_when_far(); // see this function's comment
 #endif
@@ -183,6 +194,7 @@ void piranha_plant_act_shrink_and_die(void) {
         o->oPiranhaPlantScale = 0.0f;
         cur_obj_spawn_loot_blue_coin();
         o->oAction = PIRANHA_PLANT_ACT_WAIT_TO_RESPAWN;
+        if (sync_object_is_owned_locally(o->oSyncID)) { network_send_object(o); }
     }
 
     cur_obj_scale(o->oPiranhaPlantScale);
@@ -196,8 +208,11 @@ void piranha_plant_act_shrink_and_die(void) {
  * Wait for Mario to move far away, then respawn the Piranha Plant.
  */
 void piranha_plant_act_wait_to_respawn(void) {
-    if (o->oDistanceToMario > 1200.0f) {
+    struct Object* player = nearest_player_to_object(o);
+    s32 distanceToPlayer = dist_between_objects(o, player);
+    if (distanceToPlayer > 1200.0f) {
         o->oAction = PIRANHA_PLANT_ACT_RESPAWN;
+        if (sync_object_is_owned_locally(o->oSyncID)) { network_send_object(o); }
     }
 }
 
@@ -240,7 +255,12 @@ static s8 sPiranhaPlantBiteSoundFrames[] = { 12, 28, 50, 64, -1 };
  * Piranha Plant will move to the attacked state.
  */
 void piranha_plant_act_biting(void) {
-    s32 frame = o->header.gfx.unk38.animFrame;
+    struct MarioState* marioState = nearest_mario_state_to_object(o);
+    struct Object* player = marioState->marioObj;
+    s32 distanceToPlayer = dist_between_objects(o, player);
+    s32 angleToPlayer = obj_angle_to_object(o, player);
+
+    s32 frame = o->header.gfx.animInfo.animFrame;
 
     cur_obj_become_tangible();
 
@@ -248,26 +268,27 @@ void piranha_plant_act_biting(void) {
 
     cur_obj_init_animation_with_sound(0);
 
-    cur_obj_set_hitbox_radius_and_height(150.0f, 100.0f);
-    cur_obj_set_hurtbox_radius_and_height(150.0f, 100.0f);
-
     // Play a bite sound effect on certain frames.
     if (is_item_in_array(frame, sPiranhaPlantBiteSoundFrames)) {
         cur_obj_play_sound_2(SOUND_OBJ2_PIRANHA_PLANT_BITE);
     }
 
     // Move to face the player.
-    o->oMoveAngleYaw = approach_s16_symmetric(o->oMoveAngleYaw, o->oAngleToMario, 0x400);
+    o->oMoveAngleYaw = approach_s16_symmetric(o->oMoveAngleYaw, angleToPlayer, 0x400);
 
-    if (o->oDistanceToMario > 500.0f)
-        if (cur_obj_check_if_near_animation_end())
+    if (distanceToPlayer > 500.0f) {
+        if (cur_obj_check_if_near_animation_end()) {
             o->oAction = PIRANHA_PLANT_ACT_STOPPED_BITING;
+        }
+    }
 
     // If the player is wearing the Metal Cap and interacts with the Piranha
     // Plant, the Piranha Plant will die.
-    if (o->oInteractStatus & INT_STATUS_INTERACTED)
-        if (gMarioState->flags & MARIO_METAL_CAP)
+    if (o->oInteractStatus & INT_STATUS_INTERACTED) {
+        if (marioState->flags & MARIO_METAL_CAP) {
             o->oAction = PIRANHA_PLANT_ACT_ATTACKED;
+        }
+    }
 }
 
 /**
@@ -277,11 +298,12 @@ void piranha_plant_act_biting(void) {
  * This is called from both the "stopped biting" state and the "sleeping" state.
  */
 s32 mario_moving_fast_enough_to_make_piranha_plant_bite(void) {
-    if (gMarioStates->vel[1] > 10.0f)
-        return 1;
-    if (gMarioStates->forwardVel > 10.0f)
-        return 1;
-    return 0;
+    struct MarioState* marioState = nearest_mario_state_to_object(o);
+    if (marioState->vel[1] > 10.0f)
+        return TRUE;
+    if (marioState->forwardVel > 10.0f)
+        return TRUE;
+    return FALSE;
 }
 
 /**
@@ -290,11 +312,14 @@ s32 mario_moving_fast_enough_to_make_piranha_plant_bite(void) {
  * Plant start biting again. Otherwise, make it go back to sleep.
  */
 void piranha_plant_act_stopped_biting(void) {
+    struct Object* player = nearest_player_to_object(o);
+    s32 distanceToPlayer = dist_between_objects(o, player);
     cur_obj_become_intangible();
     cur_obj_init_animation_with_sound(6);
 
-    if (cur_obj_check_if_near_animation_end())
+    if (cur_obj_check_if_near_animation_end()) {
         o->oAction = PIRANHA_PLANT_ACT_SLEEPING;
+    }
 
     /**
      * Note that this state only occurs initially when the player goes further
@@ -303,9 +328,11 @@ void piranha_plant_act_stopped_biting(void) {
      * of the Piranha Plant during the short time the Piranha Plant's nod
      * animation plays.
      */
-    if (o->oDistanceToMario < 400.0f)
-        if (mario_moving_fast_enough_to_make_piranha_plant_bite())
+    if (distanceToPlayer < 400.0f) {
+        if (mario_moving_fast_enough_to_make_piranha_plant_bite()) {
             o->oAction = PIRANHA_PLANT_ACT_BITING;
+        }
+    }
 }
 
 /**
@@ -327,11 +354,26 @@ void (*TablePiranhaPlantActions[])(void) = {
  * Main loop for bhvPiranhaPlant.
  */
 void bhv_piranha_plant_loop(void) {
-    cur_obj_call_action_function(TablePiranhaPlantActions);
+    if (!sync_object_is_initialized(o->oSyncID)) {
+        sync_object_init(o, 2000.0f);
+        sync_object_init_field(o, &o->oAction);
+        sync_object_init_field(o, &o->oInteractStatus);
+        sync_object_init_field(o, &o->oInteractType);
+        sync_object_init_field(o, &o->oMoveAngleYaw);
+        sync_object_init_field(o, &o->oPiranhaPlantScale);
+        sync_object_init_field(o, &o->oPiranhaPlantSleepMusicState);
+        sync_object_init_field(o, &o->oTimer);
+    }
 
+    cur_obj_set_hitbox_radius_and_height(150.0f, 100.0f);
+    cur_obj_set_hurtbox_radius_and_height(150.0f, 100.0f);
+
+    cur_obj_call_action_function(TablePiranhaPlantActions);
     // In WF, hide all Piranha Plants once high enough up.
     if (gCurrLevelNum == LEVEL_WF) {
-        if (gMarioObject->oPosY > 3400.0f)
+        struct Object* player = gMarioStates[0].marioObj;
+        f32 scalar = max(draw_distance_scalar(), 1.0f);
+        if (player->oPosY > 3400.0f * scalar)
             cur_obj_hide();
         else
             cur_obj_unhide();

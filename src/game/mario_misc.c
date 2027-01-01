@@ -22,19 +22,21 @@
 #include "rendering_graph_node.h"
 #include "save_file.h"
 #include "skybox.h"
+#include "hardcoded.h"
 #include "sound_init.h"
+#include "pc/network/network.h"
 
-#define TOAD_STAR_1_REQUIREMENT 12
-#define TOAD_STAR_2_REQUIREMENT 25
-#define TOAD_STAR_3_REQUIREMENT 35
+#define TOAD_STAR_1_REQUIREMENT gBehaviorValues.ToadStar1Requirement
+#define TOAD_STAR_2_REQUIREMENT gBehaviorValues.ToadStar2Requirement
+#define TOAD_STAR_3_REQUIREMENT gBehaviorValues.ToadStar3Requirement
 
-#define TOAD_STAR_1_DIALOG DIALOG_082
-#define TOAD_STAR_2_DIALOG DIALOG_076
-#define TOAD_STAR_3_DIALOG DIALOG_083
+#define TOAD_STAR_1_DIALOG gBehaviorValues.dialogs.ToadStar1Dialog
+#define TOAD_STAR_2_DIALOG gBehaviorValues.dialogs.ToadStar2Dialog
+#define TOAD_STAR_3_DIALOG gBehaviorValues.dialogs.ToadStar3Dialog
 
-#define TOAD_STAR_1_DIALOG_AFTER DIALOG_154
-#define TOAD_STAR_2_DIALOG_AFTER DIALOG_155
-#define TOAD_STAR_3_DIALOG_AFTER DIALOG_156
+#define TOAD_STAR_1_DIALOG_AFTER gBehaviorValues.dialogs.ToadStar1AfterDialog
+#define TOAD_STAR_2_DIALOG_AFTER gBehaviorValues.dialogs.ToadStar2AfterDialog
+#define TOAD_STAR_3_DIALOG_AFTER gBehaviorValues.dialogs.ToadStar3AfterDialog
 
 enum ToadMessageStates {
     TOAD_MESSAGE_FADED,
@@ -49,6 +51,10 @@ enum UnlockDoorStarStates {
     UNLOCK_DOOR_STAR_WAITING,
     UNLOCK_DOOR_STAR_SPAWNING_PARTICLES,
     UNLOCK_DOOR_STAR_DONE
+};
+
+struct PlayerColor {
+    Lights1 parts[PLAYER_PART_MAX];
 };
 
 /**
@@ -69,8 +75,9 @@ static s8 gMarioAttackScaleAnimation[3 * 6] = {
     10, 12, 16, 24, 10, 10, 10, 14, 20, 30, 10, 10, 10, 16, 20, 26, 26, 20,
 };
 
-struct MarioBodyState gBodyStates[2]; // 2nd is never accessed in practice, most likely Luigi related
-struct GraphNodeObject gMirrorMario;  // copy of Mario's geo node for drawing mirror Mario
+struct MarioBodyState gBodyStates[MAX_PLAYERS];
+struct GraphNodeObject gMirrorMario[MAX_PLAYERS];  // copy of Mario's geo node for drawing mirror Mario
+struct PlayerColor gNetworkPlayerColors[MAX_PLAYERS];
 
 // This whole file is weirdly organized. It has to be the same file due
 // to rodata boundaries and function aligns, which means the programmer
@@ -88,11 +95,11 @@ Gfx *geo_draw_mario_head_goddard(s32 callContext, struct GraphNode *node, Mat4 *
     UNUSED Mat4 *transform = c;
 
     if (callContext == GEO_CONTEXT_RENDER) {
-        if (gPlayer1Controller->controllerData != NULL && gWarpTransition.isActive == 0) {
+        if (gPlayer1Controller->controllerData != NULL && !gWarpTransition.isActive) {
             gd_copy_p1_contpad(gPlayer1Controller->controllerData);
         }
         gfx = (Gfx *) PHYSICAL_TO_VIRTUAL(gdm_gettestdl(asGenerated->parameter));
-        D_8032C6A0 = gd_vblank;
+        gGoddardVblankCallback = gd_vblank;
         sfx = gd_sfx_to_play();
         play_menu_sounds(sfx);
     }
@@ -101,9 +108,9 @@ Gfx *geo_draw_mario_head_goddard(s32 callContext, struct GraphNode *node, Mat4 *
 
 static void toad_message_faded(void) {
     if (gCurrentObject->oDistanceToMario > 700.0f) {
-        gCurrentObject->oToadMessageRecentlyTalked = 0;
+        gCurrentObject->oToadMessageRecentlyTalked = FALSE;
     }
-    if (gCurrentObject->oToadMessageRecentlyTalked == 0 && gCurrentObject->oDistanceToMario < 600.0f) {
+    if (!gCurrentObject->oToadMessageRecentlyTalked && gCurrentObject->oDistanceToMario < 600.0f) {
         gCurrentObject->oToadMessageState = TOAD_MESSAGE_OPACIFYING;
     }
 }
@@ -111,36 +118,32 @@ static void toad_message_faded(void) {
 static void toad_message_opaque(void) {
     if (gCurrentObject->oDistanceToMario > 700.0f) {
         gCurrentObject->oToadMessageState = TOAD_MESSAGE_FADING;
-    } else {
-        if (gCurrentObject->oToadMessageRecentlyTalked == 0) {
-            gCurrentObject->oInteractionSubtype = INT_SUBTYPE_NPC;
-            if (gCurrentObject->oInteractStatus & INT_STATUS_INTERACTED) {
-                gCurrentObject->oInteractStatus = 0;
-                gCurrentObject->oToadMessageState = TOAD_MESSAGE_TALKING;
-                play_toads_jingle();
-            }
+    } else if (!gCurrentObject->oToadMessageRecentlyTalked) {
+        gCurrentObject->oInteractionSubtype = INT_SUBTYPE_NPC;
+        if (gCurrentObject->oInteractStatus & INT_STATUS_INTERACTED) {
+            gCurrentObject->oInteractStatus = 0;
+            gCurrentObject->oToadMessageState = TOAD_MESSAGE_TALKING;
+            play_toads_jingle();
         }
     }
 }
 
 static void toad_message_talking(void) {
-    if (cur_obj_update_dialog_with_cutscene(3, 1, CUTSCENE_DIALOG, gCurrentObject->oToadMessageDialogId)
+    if (cur_obj_update_dialog_with_cutscene(&gMarioStates[0], 3, 1, CUTSCENE_DIALOG, gCurrentObject->oToadMessageDialogId, NULL)
         != 0) {
-        gCurrentObject->oToadMessageRecentlyTalked = 1;
+        gCurrentObject->oToadMessageRecentlyTalked = TRUE;
         gCurrentObject->oToadMessageState = TOAD_MESSAGE_FADING;
-        switch (gCurrentObject->oToadMessageDialogId) {
-            case TOAD_STAR_1_DIALOG:
-                gCurrentObject->oToadMessageDialogId = TOAD_STAR_1_DIALOG_AFTER;
-                bhv_spawn_star_no_level_exit(0);
-                break;
-            case TOAD_STAR_2_DIALOG:
-                gCurrentObject->oToadMessageDialogId = TOAD_STAR_2_DIALOG_AFTER;
-                bhv_spawn_star_no_level_exit(1);
-                break;
-            case TOAD_STAR_3_DIALOG:
-                gCurrentObject->oToadMessageDialogId = TOAD_STAR_3_DIALOG_AFTER;
-                bhv_spawn_star_no_level_exit(2);
-                break;
+
+        u32 dialogId = gCurrentObject->oToadMessageDialogId;
+        if (dialogId == TOAD_STAR_1_DIALOG) {
+            gCurrentObject->oToadMessageDialogId = TOAD_STAR_1_DIALOG_AFTER;
+            bhv_spawn_star_no_level_exit(gMarioStates[0].marioObj, 0, TRUE);
+        } else if (dialogId == TOAD_STAR_2_DIALOG) {
+            gCurrentObject->oToadMessageDialogId = TOAD_STAR_2_DIALOG_AFTER;
+            bhv_spawn_star_no_level_exit(gMarioStates[0].marioObj, 1, TRUE);
+        } else if (dialogId == TOAD_STAR_3_DIALOG) {
+            gCurrentObject->oToadMessageDialogId = TOAD_STAR_3_DIALOG_AFTER;
+            bhv_spawn_star_no_level_exit(gMarioStates[0].marioObj, 2, TRUE);
         }
     }
 }
@@ -182,33 +185,30 @@ void bhv_toad_message_loop(void) {
 
 void bhv_toad_message_init(void) {
     s32 saveFlags = save_file_get_flags();
-    s32 starCount = save_file_get_total_star_count(gCurrSaveFileNum - 1, 0, 24);
+    s32 starCount = save_file_get_total_star_count(gCurrSaveFileNum - 1, COURSE_MIN - 1, COURSE_MAX - 1);
     s32 dialogId = (gCurrentObject->oBehParams >> 24) & 0xFF;
     s32 enoughStars = TRUE;
 
-    switch (dialogId) {
-        case TOAD_STAR_1_DIALOG:
-            enoughStars = (starCount >= TOAD_STAR_1_REQUIREMENT);
-            if (saveFlags & (1 << 24)) {
-                dialogId = TOAD_STAR_1_DIALOG_AFTER;
-            }
-            break;
-        case TOAD_STAR_2_DIALOG:
-            enoughStars = (starCount >= TOAD_STAR_2_REQUIREMENT);
-            if (saveFlags & (1 << 25)) {
-                dialogId = TOAD_STAR_2_DIALOG_AFTER;
-            }
-            break;
-        case TOAD_STAR_3_DIALOG:
-            enoughStars = (starCount >= TOAD_STAR_3_REQUIREMENT);
-            if (saveFlags & (1 << 26)) {
-                dialogId = TOAD_STAR_3_DIALOG_AFTER;
-            }
-            break;
+    if (dialogId == (s32)TOAD_STAR_1_DIALOG) {
+        enoughStars = (starCount >= TOAD_STAR_1_REQUIREMENT);
+        if (saveFlags & SAVE_FLAG_COLLECTED_TOAD_STAR_1) {
+            dialogId = TOAD_STAR_1_DIALOG_AFTER;
+        }
+    } else if (dialogId == (s32)TOAD_STAR_2_DIALOG) {
+        enoughStars = (starCount >= TOAD_STAR_2_REQUIREMENT);
+        if (saveFlags & SAVE_FLAG_COLLECTED_TOAD_STAR_2) {
+            dialogId = TOAD_STAR_2_DIALOG_AFTER;
+        }
+    } else if (dialogId == (s32)TOAD_STAR_3_DIALOG) {
+        enoughStars = (starCount >= TOAD_STAR_3_REQUIREMENT);
+        if (saveFlags & SAVE_FLAG_COLLECTED_TOAD_STAR_3) {
+            dialogId = TOAD_STAR_3_DIALOG_AFTER;
+        }
     }
+
     if (enoughStars) {
         gCurrentObject->oToadMessageDialogId = dialogId;
-        gCurrentObject->oToadMessageRecentlyTalked = 0;
+        gCurrentObject->oToadMessageRecentlyTalked = FALSE;
         gCurrentObject->oToadMessageState = TOAD_MESSAGE_FADED;
         gCurrentObject->oOpacity = 81;
     } else {
@@ -218,6 +218,7 @@ void bhv_toad_message_init(void) {
 
 static void star_door_unlock_spawn_particles(s16 angleOffset) {
     struct Object *sparkleParticle = spawn_object(gCurrentObject, 0, bhvSparkleSpawn);
+    if (sparkleParticle == NULL) { return; }
 
     sparkleParticle->oPosX +=
         100.0f * sins((gCurrentObject->oUnlockDoorStarTimer * 0x2800) + angleOffset);
@@ -306,10 +307,12 @@ static Gfx *make_gfx_mario_alpha(struct GraphNodeGenerated *node, s16 alpha) {
     if (alpha == 255) {
         node->fnNode.node.flags = (node->fnNode.node.flags & 0xFF) | (LAYER_OPAQUE << 8);
         gfxHead = alloc_display_list(2 * sizeof(*gfxHead));
+        if (gfxHead == NULL) { return NULL; }
         gfx = gfxHead;
     } else {
         node->fnNode.node.flags = (node->fnNode.node.flags & 0xFF) | (LAYER_TRANSPARENT << 8);
         gfxHead = alloc_display_list(3 * sizeof(*gfxHead));
+        if (gfxHead == NULL) { return NULL; }
         gfx = gfxHead;
         gDPSetAlphaCompare(gfx++, G_AC_DITHER);
     }
@@ -318,14 +321,38 @@ static Gfx *make_gfx_mario_alpha(struct GraphNodeGenerated *node, s16 alpha) {
     return gfxHead;
 }
 
+static u8 geo_get_processing_object_index(void) {
+    // sloppy way to fix mirror marios
+    for (s32 i = 0; i < MAX_PLAYERS; i++) {
+        if ((struct GraphNodeObject*)gCurGraphNodeObject == &gMirrorMario[i]) {
+            return i;
+        }
+    }
+    if (gCurGraphNodeProcessingObject == NULL) { return 0; }
+
+    struct NetworkPlayer* np = network_player_from_global_index(gCurGraphNodeProcessingObject->globalPlayerIndex);
+    u8 index = (np == NULL) ? 0 : np->localIndex;
+    return (index >= MAX_PLAYERS) ? 0 : index;
+}
+
+static struct MarioState* geo_get_mario_state(void) {
+    u8 index = geo_get_processing_object_index();
+    return &gMarioStates[index];
+}
+
+static struct MarioBodyState* geo_get_body_state(void) {
+    u8 index = geo_get_processing_object_index();
+    return &gBodyStates[index];
+}
+
 /**
  * Sets the correct blend mode and color for mirror Mario.
  */
-Gfx *geo_mirror_mario_set_alpha(s32 callContext, struct GraphNode *node, UNUSED Mat4 *c) {
+Gfx* geo_mirror_mario_set_alpha(s32 callContext, struct GraphNode* node, UNUSED Mat4* c) {
     UNUSED u8 unused1[4];
-    Gfx *gfx = NULL;
-    struct GraphNodeGenerated *asGenerated = (struct GraphNodeGenerated *) node;
-    struct MarioBodyState *bodyState = &gBodyStates[asGenerated->parameter];
+    Gfx* gfx = NULL;
+    struct GraphNodeGenerated* asGenerated = (struct GraphNodeGenerated*) node;
+    struct MarioBodyState* bodyState = geo_get_body_state();
     s16 alpha;
     UNUSED u8 unused2[4];
 
@@ -341,13 +368,13 @@ Gfx *geo_mirror_mario_set_alpha(s32 callContext, struct GraphNode *node, UNUSED 
  * If Mario is standing still, he is always high poly. If he is running,
  * his level of detail depends on the distance to the camera.
  */
-Gfx *geo_switch_mario_stand_run(s32 callContext, struct GraphNode *node, UNUSED Mat4 *mtx) {
-    struct GraphNodeSwitchCase *switchCase = (struct GraphNodeSwitchCase *) node;
-    struct MarioBodyState *bodyState = &gBodyStates[switchCase->numCases];
+Gfx* geo_switch_mario_stand_run(s32 callContext, struct GraphNode* node, UNUSED Mat4* mtx) {
+    struct GraphNodeSwitchCase* switchCase = (struct GraphNodeSwitchCase*) node;
+    struct MarioBodyState* bodyState = geo_get_body_state();
 
     if (callContext == GEO_CONTEXT_RENDER) {
         // assign result. 0 if moving, 1 if stationary.
-        switchCase->selectedCase = ((bodyState->action & ACT_FLAG_STATIONARY) == FALSE);
+        switchCase->selectedCase = ((bodyState->action & ACT_FLAG_STATIONARY) == 0);
     }
     return NULL;
 }
@@ -355,9 +382,9 @@ Gfx *geo_switch_mario_stand_run(s32 callContext, struct GraphNode *node, UNUSED 
 /**
  * Geo node script that makes Mario blink
  */
-Gfx *geo_switch_mario_eyes(s32 callContext, struct GraphNode *node, UNUSED Mat4 *c) {
-    struct GraphNodeSwitchCase *switchCase = (struct GraphNodeSwitchCase *) node;
-    struct MarioBodyState *bodyState = &gBodyStates[switchCase->numCases];
+Gfx* geo_switch_mario_eyes(s32 callContext, struct GraphNode* node, UNUSED Mat4* c) {
+    struct GraphNodeSwitchCase* switchCase = (struct GraphNodeSwitchCase*) node;
+    struct MarioBodyState* bodyState = geo_get_body_state();
     s16 blinkFrame;
 
     if (callContext == GEO_CONTEXT_RENDER) {
@@ -365,10 +392,12 @@ Gfx *geo_switch_mario_eyes(s32 callContext, struct GraphNode *node, UNUSED Mat4 
             blinkFrame = ((switchCase->numCases * 32 + gAreaUpdateCounter) >> 1) & 0x1F;
             if (blinkFrame < 7) {
                 switchCase->selectedCase = gMarioBlinkAnimation[blinkFrame];
-            } else {
+            }
+            else {
                 switchCase->selectedCase = 0;
             }
-        } else {
+        }
+        else {
             switchCase->selectedCase = bodyState->eyeState - 1;
         }
     }
@@ -378,21 +407,34 @@ Gfx *geo_switch_mario_eyes(s32 callContext, struct GraphNode *node, UNUSED Mat4 
 /**
  * Makes Mario's upper body tilt depending on the rotation stored in his bodyState
  */
-Gfx *geo_mario_tilt_torso(s32 callContext, struct GraphNode *node, UNUSED Mat4 *c) {
-    struct GraphNodeGenerated *asGenerated = (struct GraphNodeGenerated *) node;
-    struct MarioBodyState *bodyState = &gBodyStates[asGenerated->parameter];
+Gfx* geo_mario_tilt_torso(s32 callContext, struct GraphNode* node, Mat4* mtx) {
+    Mat4 * curTransform = mtx;
+    u8 plrIdx = geo_get_processing_object_index();
+    struct MarioBodyState* bodyState = &gBodyStates[plrIdx];
     s32 action = bodyState->action;
 
+    u8 charIndex = gNetworkPlayers[plrIdx].overrideModelIndex;
+    if (charIndex >= CT_MAX) { charIndex = 0; }
+    struct Character* character = &gCharacters[charIndex];
+
     if (callContext == GEO_CONTEXT_RENDER) {
-        struct GraphNodeRotation *rotNode = (struct GraphNodeRotation *) node->next;
+        struct GraphNodeRotation* rotNode = (struct GraphNodeRotation*) node->next;
 
         if (action != ACT_BUTT_SLIDE && action != ACT_HOLD_BUTT_SLIDE && action != ACT_WALKING
             && action != ACT_RIDING_SHELL_GROUND) {
             vec3s_copy(bodyState->torsoAngle, gVec3sZero);
         }
-        rotNode->rotation[0] = bodyState->torsoAngle[1];
-        rotNode->rotation[1] = bodyState->torsoAngle[2];
-        rotNode->rotation[2] = bodyState->torsoAngle[0];
+        rotNode->rotation[0] = bodyState->torsoAngle[1] * character->torsoRotMult;
+        rotNode->rotation[1] = bodyState->torsoAngle[2] * character->torsoRotMult;
+        rotNode->rotation[2] = bodyState->torsoAngle[0] * character->torsoRotMult;
+        if (plrIdx != 0) {
+            // only interpolate angles for the local player
+            vec3s_copy(rotNode->prevRotation, rotNode->rotation);
+            rotNode->prevTimestamp = gGlobalTimer;
+        }
+        // update torso position in bodyState
+        get_pos_from_transform_mtx(bodyState->torsoPos, *curTransform, *gCurGraphNodeCamera->matrixPtr);
+        bodyState->updateTorsoTime = gGlobalTimer;
     }
     return NULL;
 }
@@ -400,19 +442,24 @@ Gfx *geo_mario_tilt_torso(s32 callContext, struct GraphNode *node, UNUSED Mat4 *
 /**
  * Makes Mario's head rotate with the camera angle when in C-up mode
  */
-Gfx *geo_mario_head_rotation(s32 callContext, struct GraphNode *node, UNUSED Mat4 *c) {
-    struct GraphNodeGenerated *asGenerated = (struct GraphNodeGenerated *) node;
-    struct MarioBodyState *bodyState = &gBodyStates[asGenerated->parameter];
+Gfx* geo_mario_head_rotation(s32 callContext, struct GraphNode* node, Mat4* c) {
+    u8 plrIdx = geo_get_processing_object_index();
+    struct MarioBodyState* bodyState = &gBodyStates[plrIdx];
     s32 action = bodyState->action;
 
-    if (callContext == GEO_CONTEXT_RENDER) {
-        struct GraphNodeRotation *rotNode = (struct GraphNodeRotation *) node->next;
-        struct Camera *camera = gCurGraphNodeCamera->config.camera;
+    bool marioActive = gMarioObjects[plrIdx] != NULL && gMarioObjects[plrIdx]->activeFlags != ACTIVE_FLAG_DEACTIVATED;
 
-        if (camera->mode == CAMERA_MODE_C_UP) {
-            rotNode->rotation[0] = gPlayerCameraState->headRotation[1];
-            rotNode->rotation[2] = gPlayerCameraState->headRotation[0];
-        } else if (action & ACT_FLAG_WATER_OR_TEXT) {
+    if (callContext == GEO_CONTEXT_RENDER) {
+        struct GraphNodeRotation* rotNode = (struct GraphNodeRotation*) node->next;
+        struct Camera* camera = gCurGraphNodeCamera->config.camera;
+
+        if (!marioActive) {
+            node->flags &= ~GRAPH_RENDER_ACTIVE;
+        } else if (((plrIdx == 0) && (camera->mode == CAMERA_MODE_C_UP)) || ((plrIdx != 0) && (action == ACT_FIRST_PERSON))) {
+            rotNode->rotation[0] = gPlayerCameraState[plrIdx].headRotation[1];
+            rotNode->rotation[2] = gPlayerCameraState[plrIdx].headRotation[0];
+        }
+        else if (action & ACT_FLAG_WATER_OR_TEXT) {
             rotNode->rotation[0] = bodyState->headAngle[1];
             rotNode->rotation[1] = bodyState->headAngle[2];
             rotNode->rotation[2] = bodyState->headAngle[0];
@@ -420,6 +467,17 @@ Gfx *geo_mario_head_rotation(s32 callContext, struct GraphNode *node, UNUSED Mat
             vec3s_set(bodyState->headAngle, 0, 0, 0);
             vec3s_set(rotNode->rotation, 0, 0, 0);
         }
+
+        if (plrIdx != 0) {
+            // only interpolate angles for the local player
+            vec3s_copy(rotNode->prevRotation, rotNode->rotation);
+            rotNode->prevTimestamp = gGlobalTimer;
+        }
+
+        // update head position in bodyState
+        get_pos_from_transform_mtx(bodyState->headPos,
+                                   *c,
+                                   *gCurGraphNodeCamera->matrixPtr);
     }
     return NULL;
 }
@@ -428,19 +486,21 @@ Gfx *geo_mario_head_rotation(s32 callContext, struct GraphNode *node, UNUSED Mat
  * Switch between hand models.
  * Possible options are described in the MarioHandGSCId enum.
  */
-Gfx *geo_switch_mario_hand(s32 callContext, struct GraphNode *node, UNUSED Mat4 *c) {
-    struct GraphNodeSwitchCase *switchCase = (struct GraphNodeSwitchCase *) node;
-    struct MarioBodyState *bodyState = &gBodyStates[0];
+Gfx* geo_switch_mario_hand(s32 callContext, struct GraphNode* node, UNUSED Mat4* c) {
+    struct GraphNodeSwitchCase* switchCase = (struct GraphNodeSwitchCase*) node;
+    struct MarioBodyState* bodyState = geo_get_body_state();
 
     if (callContext == GEO_CONTEXT_RENDER) {
         if (bodyState->handState == MARIO_HAND_FISTS) {
             // switch between fists (0) and open (1)
             switchCase->selectedCase = ((bodyState->action & ACT_FLAG_SWIMMING_OR_FLYING) != 0);
-        } else {
+        }
+        else {
             if (switchCase->numCases == 0) {
                 switchCase->selectedCase =
                     (bodyState->handState < 5) ? bodyState->handState : MARIO_HAND_OPEN;
-            } else {
+            }
+            else {
                 switchCase->selectedCase =
                     (bodyState->handState < 2) ? bodyState->handState : MARIO_HAND_FISTS;
             }
@@ -457,23 +517,30 @@ Gfx *geo_switch_mario_hand(s32 callContext, struct GraphNode *node, UNUSED Mat4 
  * ! Since the animation gets updated in GEO_CONTEXT_RENDER, drawing Mario multiple times
  * (such as in the mirror room) results in a faster and desynced punch / kick animation.
  */
-Gfx *geo_mario_hand_foot_scaler(s32 callContext, struct GraphNode *node, UNUSED Mat4 *c) {
-    static s16 sMarioAttackAnimCounter = 0;
-    struct GraphNodeGenerated *asGenerated = (struct GraphNodeGenerated *) node;
-    struct GraphNodeScale *scaleNode = (struct GraphNodeScale *) node->next;
-    struct MarioBodyState *bodyState = &gBodyStates[0];
+Gfx* geo_mario_hand_foot_scaler(s32 callContext, struct GraphNode* node, Mat4* mtx) {
+    Mat4 * curTransform = mtx;
+    static s16 sMarioAttackAnimCounter[MAX_PLAYERS] = { 0 };
+    struct GraphNodeGenerated* asGenerated = (struct GraphNodeGenerated*) node;
+    struct GraphNodeScale* scaleNode = (struct GraphNodeScale*) node->next;
+    u8 index = geo_get_processing_object_index();
+    struct MarioBodyState* bodyState = geo_get_body_state();
 
     if (callContext == GEO_CONTEXT_RENDER) {
         scaleNode->scale = 1.0f;
         if (asGenerated->parameter == bodyState->punchState >> 6) {
-            if (sMarioAttackAnimCounter != gAreaUpdateCounter && (bodyState->punchState & 0x3F) > 0) {
+            if (sMarioAttackAnimCounter[index] != gAreaUpdateCounter && (bodyState->punchState & 0x3F) > 0) {
                 bodyState->punchState -= 1;
-                sMarioAttackAnimCounter = gAreaUpdateCounter;
+                sMarioAttackAnimCounter[index] = gAreaUpdateCounter;
             }
             scaleNode->scale =
                 gMarioAttackScaleAnimation[asGenerated->parameter * 6 + (bodyState->punchState & 0x3F)]
                 / 10.0f;
         }
+        // update hand/foot position in bodyState
+        get_pos_from_transform_mtx(bodyState->handFootPos[(asGenerated->parameter & 0x03)],
+                                   *curTransform,
+                                   *gCurGraphNodeCamera->matrixPtr);
+
     }
     return NULL;
 }
@@ -481,9 +548,9 @@ Gfx *geo_mario_hand_foot_scaler(s32 callContext, struct GraphNode *node, UNUSED 
 /**
  * Switch between normal cap, wing cap, vanish cap and metal cap.
  */
-Gfx *geo_switch_mario_cap_effect(s32 callContext, struct GraphNode *node, UNUSED Mat4 *c) {
-    struct GraphNodeSwitchCase *switchCase = (struct GraphNodeSwitchCase *) node;
-    struct MarioBodyState *bodyState = &gBodyStates[switchCase->numCases];
+Gfx* geo_switch_mario_cap_effect(s32 callContext, struct GraphNode* node, UNUSED Mat4* c) {
+    struct GraphNodeSwitchCase* switchCase = (struct GraphNodeSwitchCase*) node;
+    struct MarioBodyState* bodyState = geo_get_body_state();
 
     if (callContext == GEO_CONTEXT_RENDER) {
         switchCase->selectedCase = bodyState->modelState >> 8;
@@ -495,18 +562,20 @@ Gfx *geo_switch_mario_cap_effect(s32 callContext, struct GraphNode *node, UNUSED
  * Determine whether Mario's head is drawn with or without a cap on.
  * Also sets the visibility of the wing cap wings on or off.
  */
-Gfx *geo_switch_mario_cap_on_off(s32 callContext, struct GraphNode *node, UNUSED Mat4 *c) {
-    struct GraphNode *next = node->next;
-    struct GraphNodeSwitchCase *switchCase = (struct GraphNodeSwitchCase *) node;
-    struct MarioBodyState *bodyState = &gBodyStates[switchCase->numCases];
+Gfx* geo_switch_mario_cap_on_off(s32 callContext, struct GraphNode* node, UNUSED Mat4* c) {
+    struct GraphNode* next = node->next;
+    struct GraphNodeSwitchCase* switchCase = (struct GraphNodeSwitchCase*) node;
+    struct MarioBodyState* bodyState = geo_get_body_state();
 
     if (callContext == GEO_CONTEXT_RENDER) {
+        if (switchCase == NULL || bodyState == NULL) { return NULL; }
         switchCase->selectedCase = bodyState->capState & 1;
         while (next != node) {
             if (next->type == GRAPH_NODE_TYPE_TRANSLATION_ROTATION) {
                 if (bodyState->capState & 2) {
                     next->flags |= GRAPH_RENDER_ACTIVE;
-                } else {
+                }
+                else {
                     next->flags &= ~GRAPH_RENDER_ACTIVE;
                 }
             }
@@ -520,14 +589,15 @@ Gfx *geo_switch_mario_cap_on_off(s32 callContext, struct GraphNode *node, UNUSED
  * Geo node script that makes the wings on Mario's wing cap flap.
  * Should be placed before a rotation node.
  */
-Gfx *geo_mario_rotate_wing_cap_wings(s32 callContext, struct GraphNode *node, UNUSED Mat4 *c) {
+Gfx* geo_mario_rotate_wing_cap_wings(s32 callContext, struct GraphNode* node, UNUSED Mat4* c) {
     s16 rotX;
-    struct GraphNodeGenerated *asGenerated = (struct GraphNodeGenerated *) node;
+    struct GraphNodeGenerated* asGenerated = (struct GraphNodeGenerated*) node;
+    struct MarioBodyState* bodyState = geo_get_body_state();
 
     if (callContext == GEO_CONTEXT_RENDER) {
-        struct GraphNodeRotation *rotNode = (struct GraphNodeRotation *) node->next;
+        struct GraphNodeRotation* rotNode = (struct GraphNodeRotation*) node->next;
 
-        if (gBodyStates[asGenerated->parameter >> 1].wingFlutter == FALSE) {
+        if (!bodyState->wingFlutter) {
             rotX = (coss((gAreaUpdateCounter & 0xF) << 12) + 1.0f) * 4096.0f;
         } else {
             rotX = (coss((gAreaUpdateCounter & 7) << 13) + 1.0f) * 6144.0f;
@@ -544,37 +614,39 @@ Gfx *geo_mario_rotate_wing_cap_wings(s32 callContext, struct GraphNode *node, UN
 /**
  * Geo node that updates the held object node and the HOLP.
  */
-Gfx *geo_switch_mario_hand_grab_pos(s32 callContext, struct GraphNode *b, Mat4 *mtx) {
-    struct GraphNodeHeldObject *asHeldObj = (struct GraphNodeHeldObject *) b;
-    Mat4 *curTransform = mtx;
-    struct MarioState *marioState = &gMarioStates[asHeldObj->playerIndex];
+Gfx* geo_switch_mario_hand_grab_pos(s32 callContext, struct GraphNode* b, Mat4* mtx) {
+    struct GraphNodeHeldObject* asHeldObj = (struct GraphNodeHeldObject*) b;
+    Mat4* curTransform = mtx;
+    struct MarioState* marioState = geo_get_mario_state();
 
     if (callContext == GEO_CONTEXT_RENDER) {
         asHeldObj->objNode = NULL;
         if (marioState->heldObj != NULL) {
             asHeldObj->objNode = marioState->heldObj;
             switch (marioState->marioBodyState->grabPos) {
-                case GRAB_POS_LIGHT_OBJ:
-                    if (marioState->action & ACT_FLAG_THROWING) {
-                        vec3s_set(asHeldObj->translation, 50, 0, 0);
-                    } else {
-                        vec3s_set(asHeldObj->translation, 50, 0, 110);
-                    }
-                    break;
-                case GRAB_POS_HEAVY_OBJ:
-                    vec3s_set(asHeldObj->translation, 145, -173, 180);
-                    break;
-                case GRAB_POS_BOWSER:
-                    vec3s_set(asHeldObj->translation, 80, -270, 1260);
-                    break;
+            case GRAB_POS_LIGHT_OBJ:
+                if (marioState->action & ACT_FLAG_THROWING) {
+                    vec3s_set(asHeldObj->translation, 50, 0, 0);
+                }
+                else {
+                    vec3s_set(asHeldObj->translation, 50, 0, 110);
+                }
+                break;
+            case GRAB_POS_HEAVY_OBJ:
+                vec3s_set(asHeldObj->translation, 145, -173, 180);
+                break;
+            case GRAB_POS_BOWSER:
+                vec3s_set(asHeldObj->translation, 80, -270, 1260);
+                break;
             }
         }
-    } else if (callContext == GEO_CONTEXT_HELD_OBJ) {
+    }
+    else if (callContext == GEO_CONTEXT_HELD_OBJ) {
         // ! The HOLP is set here, which is why it only updates when the held object is drawn.
         // This is why it won't update during a pause buffered hitstun or when the camera is very far
         // away.
         get_pos_from_transform_mtx(marioState->marioBodyState->heldObjLastPosition, *curTransform,
-                                   *gCurGraphNodeCamera->matrixPtr);
+            (f32(*)[4])gCurGraphNodeCamera->matrixPtr);
     }
     return NULL;
 }
@@ -586,44 +658,46 @@ Gfx *geo_switch_mario_hand_grab_pos(s32 callContext, struct GraphNode *b, Mat4 *
  * Geo node that creates a clone of Mario's geo node and updates it to becomes
  * a mirror image of the player.
  */
-Gfx *geo_render_mirror_mario(s32 callContext, struct GraphNode *node, UNUSED Mat4 *c) {
-    f32 mirroredX;
-    struct Object *mario = gMarioStates->marioObj;
+Gfx* geo_render_mirror_mario(s32 callContext, struct GraphNode* node, UNUSED Mat4* c) {
+    for (s32 i = 0; i < MAX_PLAYERS; i++) {
+        f32 mirroredX;
+        struct MarioState* marioState = &gMarioStates[i];
+        struct Object* mario = marioState->marioObj;
 
-    switch (callContext) {
-        case GEO_CONTEXT_CREATE:
-            init_graph_node_object(NULL, &gMirrorMario, NULL, gVec3fZero, gVec3sZero, gVec3fOne);
-            break;
-        case GEO_CONTEXT_AREA_LOAD:
-            geo_add_child(node, &gMirrorMario.node);
-            break;
-        case GEO_CONTEXT_AREA_UNLOAD:
-            geo_remove_child(&gMirrorMario.node);
-            break;
-        case GEO_CONTEXT_RENDER:
-            if (mario->header.gfx.pos[0] > 1700.0f) {
-                // TODO: Is this a geo layout copy or a graph node copy?
-                gMirrorMario.sharedChild = mario->header.gfx.sharedChild;
-                gMirrorMario.unk18 = mario->header.gfx.unk18;
-                vec3s_copy(gMirrorMario.angle, mario->header.gfx.angle);
-                vec3f_copy(gMirrorMario.pos, mario->header.gfx.pos);
-                vec3f_copy(gMirrorMario.scale, mario->header.gfx.scale);
-                // FIXME: why does this set unk38, an inline struct, to a ptr to another one? wrong
-                // GraphNode types again?
-                gMirrorMario.unk38 = *(struct GraphNodeObject_sub *) &mario->header.gfx.unk38.animID;
-                mirroredX = MIRROR_X - gMirrorMario.pos[0];
-                gMirrorMario.pos[0] = mirroredX + MIRROR_X;
-                gMirrorMario.angle[1] = -gMirrorMario.angle[1];
-                gMirrorMario.scale[0] *= -1.0f;
-                // FIXME: Why doesn't this match?
-                // gMirrorMario.node.flags |= 1;
-                ((s16 *) &gMirrorMario)[1] |= 1;
-            } else {
-                // FIXME: Why doesn't this match?
-                // gMirrorMario.node.flags &= ~1;
-                ((s16 *) &gMirrorMario)[1] &= ~1;
-            }
-            break;
+        switch (callContext) {
+            case GEO_CONTEXT_CREATE:
+                init_graph_node_object(NULL, &gMirrorMario[i], NULL, gVec3fZero, gVec3sZero, gVec3fOne);
+                break;
+            case GEO_CONTEXT_AREA_LOAD:
+                geo_add_child(node, &gMirrorMario[i].node);
+                break;
+            case GEO_CONTEXT_AREA_UNLOAD:
+                geo_remove_child_from_parent(node, &gMirrorMario[i].node);
+                break;
+            case GEO_CONTEXT_RENDER:
+                if (mario && (((struct GraphNode*)&mario->header.gfx)->flags & GRAPH_RENDER_ACTIVE)) {
+                    // TODO: Is this a geo layout copy or a graph node copy?
+                    gMirrorMario[i].sharedChild = mario->header.gfx.sharedChild;
+                    dynos_actor_override((void*)&gMirrorMario[i].sharedChild);
+                    gMirrorMario[i].areaIndex = mario->header.gfx.areaIndex;
+                    vec3s_copy(gMirrorMario[i].angle, mario->header.gfx.angle);
+                    vec3f_copy(gMirrorMario[i].pos, mario->header.gfx.pos);
+                    vec3f_copy(gMirrorMario[i].scale, mario->header.gfx.scale);
+                    // FIXME: why does this set unk38, an inline struct, to a ptr to another one? wrong
+                    // GraphNode types again?
+                    gMirrorMario[i].animInfo = *(struct AnimInfo*) & mario->header.gfx.animInfo.animID;
+                    mirroredX = MIRROR_X - gMirrorMario[i].pos[0];
+                    gMirrorMario[i].pos[0] = mirroredX + MIRROR_X;
+                    gMirrorMario[i].angle[1] = -gMirrorMario[i].angle[1];
+                    gMirrorMario[i].scale[0] *= -1.0f;
+                    // TODO: enabling rendering can cause the game to crash when two players are in the mirror room
+                    //gMirrorMario[i].node.flags |= GRAPH_RENDER_ACTIVE;
+                    gMirrorMario[i].node.flags &= ~GRAPH_RENDER_ACTIVE;
+                } else {
+                    gMirrorMario[i].node.flags &= ~GRAPH_RENDER_ACTIVE;
+                }
+                break;
+        }
     }
     return NULL;
 }
@@ -632,14 +706,22 @@ Gfx *geo_render_mirror_mario(s32 callContext, struct GraphNode *node, UNUSED Mat
  * Since Mirror Mario has an x scale of -1, the mesh becomes inside out.
  * This node corrects that by changing the culling mode accordingly.
  */
-Gfx *geo_mirror_mario_backface_culling(s32 callContext, struct GraphNode *node, UNUSED Mat4 *c) {
-    struct GraphNodeGenerated *asGenerated = (struct GraphNodeGenerated *) node;
-    Gfx *gfx = NULL;
+Gfx* geo_mirror_mario_backface_culling(s32 callContext, struct GraphNode* node, UNUSED Mat4* c) {
+    struct GraphNodeGenerated* asGenerated = (struct GraphNodeGenerated*) node;
+    Gfx* gfx = NULL;
 
-    if (callContext == GEO_CONTEXT_RENDER && gCurGraphNodeObject == &gMirrorMario) {
+    u8 isMirrorMario = FALSE;
+    for (s32 i = 0; i < MAX_PLAYERS; i++) {
+        if (gCurGraphNodeObject == &gMirrorMario[i]) {
+            isMirrorMario = TRUE;
+        }
+    }
+
+    if (callContext == GEO_CONTEXT_RENDER && isMirrorMario) {
         gfx = alloc_display_list(3 * sizeof(*gfx));
+        if (gfx == NULL) { return NULL; }
 
-        if (asGenerated->parameter == 0) {
+        if ((asGenerated->parameter & 0x01) == 0) {
             gSPClearGeometryMode(&gfx[0], G_CULL_BACK);
             gSPSetGeometryMode(&gfx[1], G_CULL_FRONT);
             gSPEndDisplayList(&gfx[2]);
@@ -648,7 +730,88 @@ Gfx *geo_mirror_mario_backface_culling(s32 callContext, struct GraphNode *node, 
             gSPSetGeometryMode(&gfx[1], G_CULL_BACK);
             gSPEndDisplayList(&gfx[2]);
         }
-        asGenerated->fnNode.node.flags = (asGenerated->fnNode.node.flags & 0xFF) | (LAYER_OPAQUE << 8);
+        u32 layer = ((asGenerated->parameter & 0x02) == 2) ? LAYER_TRANSPARENT : LAYER_OPAQUE;
+        asGenerated->fnNode.node.flags = (asGenerated->fnNode.node.flags & 0xFF) | (layer << 8);
     }
+    return gfx;
+}
+
+static struct PlayerColor geo_mario_get_player_color(const struct PlayerPalette *palette) {
+    struct PlayerColor color = { 0 };
+    for (s32 part = 0; part != PLAYER_PART_MAX; ++part) {
+        color.parts[part] = (Lights1) gdSPDefLights1(
+            palette->parts[part][0] / 2,
+            palette->parts[part][1] / 2,
+            palette->parts[part][2] / 2,
+            palette->parts[part][0],
+            palette->parts[part][1],
+            palette->parts[part][2], 
+            0x28, 0x28, 0x28
+        );
+    }
+    return color;
+}
+
+static Gfx *geo_mario_create_player_colors_dl(s32 index, Gfx *capEnemyGfx, Gfx *capEnemyDecalGfx) {
+    s32 size = ((PLAYER_PART_MAX * 2) + 1) + (capEnemyGfx != NULL) + (capEnemyDecalGfx != NULL);
+    Gfx *gfx = alloc_display_list(size * sizeof(Gfx));
+    if (gfx) {
+        Gfx *gfxp = gfx;
+        for (s32 part = 0; part != PLAYER_PART_MAX; ++part) {
+            gSPLight(gfxp++, &gNetworkPlayerColors[index].parts[part].l, (2 * (part + 1)) + 1);
+            gSPLight(gfxp++, &gNetworkPlayerColors[index].parts[part].a, (2 * (part + 1)) + 2);
+        }
+        if (capEnemyGfx) { gSPDisplayList(gfxp++, capEnemyGfx); }
+        if (capEnemyDecalGfx) { gSPDisplayList(gfxp++, capEnemyDecalGfx); }
+        gSPEndDisplayList(gfxp);
+    }
+    return gfx;
+}
+
+/**
+ * Generate DL that sets player color depending on player number.
+ */
+Gfx* geo_mario_set_player_colors(s32 callContext, struct GraphNode* node, UNUSED Mat4* c) {
+    struct GraphNodeGenerated* asGenerated = (struct GraphNodeGenerated*) node;
+    Gfx* gfx = NULL;
+    u8 index = geo_get_processing_object_index();
+
+    struct PlayerColor color = geo_mario_get_player_color(&gNetworkPlayers[index].overridePalette);
+    gNetworkPlayerColors[index] = color;
+
+    struct MarioBodyState* bodyState = &gBodyStates[index];
+
+    if (callContext == GEO_CONTEXT_RENDER) {
+        gfx = geo_mario_create_player_colors_dl(index, NULL, NULL);
+        u32 layer = LAYER_OPAQUE;
+        if (asGenerated->parameter == 0) {
+            // put on transparent layer if vanish effect, opaque otherwise
+            layer = ((bodyState->modelState >> 8) & 1) ? LAYER_TRANSPARENT : LAYER_OPAQUE;
+        } else if (asGenerated->parameter == 1) {
+            layer = LAYER_OPAQUE;
+        } else if (asGenerated->parameter == 2) {
+            layer = LAYER_TRANSPARENT;
+        } else if (asGenerated->parameter >= 3) {
+            layer = asGenerated->parameter - 3;
+        }
+        asGenerated->fnNode.node.flags = (asGenerated->fnNode.node.flags & 0xFF) | (layer << 8);
+    }
+    return gfx;
+}
+
+Gfx* geo_mario_cap_display_list(s32 callContext, struct GraphNode* node, UNUSED Mat4* c) {
+    if (callContext != GEO_CONTEXT_RENDER) { return NULL; }
+    u8 globalIndex = geo_get_processing_object_index();
+
+    struct PlayerColor color = geo_mario_get_player_color(&gNetworkPlayers[globalIndex].overridePalette);
+    gNetworkPlayerColors[globalIndex] = color;
+
+    u8 charIndex = gNetworkPlayers[globalIndex].overrideModelIndex;
+    if (charIndex >= CT_MAX) { charIndex = 0; }
+    struct Character* character = &gCharacters[charIndex];
+
+    Gfx *gfx = geo_mario_create_player_colors_dl(globalIndex, character->capEnemyGfx, character->capEnemyDecalGfx);
+    struct GraphNodeGenerated* asGenerated = (struct GraphNodeGenerated*)node;
+    asGenerated->fnNode.node.flags = (asGenerated->fnNode.node.flags & 0xFF) | (character->capEnemyLayer << 8);
     return gfx;
 }

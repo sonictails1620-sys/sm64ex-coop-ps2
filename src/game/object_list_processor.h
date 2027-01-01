@@ -23,7 +23,7 @@
 /**
  * The maximum number of objects that can be loaded at once.
  */
-#define OBJECT_POOL_CAPACITY 240
+#define OBJECT_POOL_CAPACITY 960
 
 /**
  * Every object is categorized into an object list, which controls the order
@@ -85,7 +85,7 @@ extern struct ObjectNode *gObjectLists;
 extern struct ObjectNode gFreeObjectList;
 
 extern struct Object *gMarioObject;
-extern struct Object *gLuigiObject;
+extern struct Object *gMarioObjects[];
 extern struct Object *gCurrentObject;
 
 extern const BehaviorScript *gCurBhvCommand;
@@ -98,12 +98,14 @@ extern s32 gNumStaticSurfaces;
 
 extern struct MemoryPool *gObjectMemoryPool;
 
+extern struct Object* gCheckingSurfaceCollisionsForObject;
 extern s16 gCheckingSurfaceCollisionsForCamera;
 extern s16 gFindFloorIncludeSurfaceIntangible;
 extern s16 *gEnvironmentRegions;
 extern s32 gEnvironmentLevels[20];
 extern s8 gDoorAdjacentRooms[60][2];
 extern s16 gMarioCurrentRoom;
+extern s16 gDoorCurrentRoom;
 extern s16 D_8035FEE2;
 extern s16 D_8035FEE4;
 extern s16 gTHIWaterDrained;

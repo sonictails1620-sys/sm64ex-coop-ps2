@@ -1,4 +1,5 @@
 #include <PR/ultratypes.h>
+#include <string.h>
 
 #include "area.h"
 #include "actors/common1.h"
@@ -22,16 +23,24 @@
 #include "seq_ids.h"
 #include "sm64.h"
 #include "sound_init.h"
-#include "thread6.h"
+#include "rumble_init.h"
+#include "hardcoded.h"
 
-#define INT_GROUND_POUND_OR_TWIRL (1 << 0) // 0x01
-#define INT_PUNCH                 (1 << 1) // 0x02
-#define INT_KICK                  (1 << 2) // 0x04
-#define INT_TRIP                  (1 << 3) // 0x08
-#define INT_SLIDE_KICK            (1 << 4) // 0x10
-#define INT_FAST_ATTACK_OR_SHELL  (1 << 5) // 0x20
-#define INT_HIT_FROM_ABOVE        (1 << 6) // 0x40
-#define INT_HIT_FROM_BELOW        (1 << 7) // 0x80
+#include "pc/configfile.h"
+#include "pc/network/network.h"
+#include "pc/lua/smlua_hooks.h"
+#include "pc/cheats.h"
+
+enum InteractionFlag {
+    INT_GROUND_POUND_OR_TWIRL      = (1 << 0), // 0x01
+    INT_PUNCH                      = (1 << 1), // 0x02
+    INT_KICK                       = (1 << 2), // 0x04
+    INT_TRIP                       = (1 << 3), // 0x08
+    INT_SLIDE_KICK                 = (1 << 4), // 0x10
+    INT_FAST_ATTACK_OR_SHELL       = (1 << 5), // 0x20
+    INT_HIT_FROM_ABOVE             = (1 << 6), // 0x40
+    INT_HIT_FROM_BELOW             = (1 << 7), // 0x80
+};
 
 #define INT_ATTACK_NOT_FROM_BELOW                                                 \
     (INT_GROUND_POUND_OR_TWIRL | INT_PUNCH | INT_KICK | INT_TRIP | INT_SLIDE_KICK \
@@ -44,6 +53,9 @@
 #define INT_ATTACK_NOT_WEAK_FROM_ABOVE                                                \
     (INT_GROUND_POUND_OR_TWIRL | INT_PUNCH | INT_KICK | INT_TRIP | INT_HIT_FROM_BELOW)
 
+#define INT_ATTACK_SLIDE                                                              \
+    (INT_SLIDE_KICK | INT_FAST_ATTACK_OR_SHELL)
+
 u8 sDelayInvincTimer;
 s16 sInvulnerable;
 u32 interact_coin(struct MarioState *, u32, struct Object *);
@@ -54,6 +66,7 @@ u32 interact_warp(struct MarioState *, u32, struct Object *);
 u32 interact_warp_door(struct MarioState *, u32, struct Object *);
 u32 interact_door(struct MarioState *, u32, struct Object *);
 u32 interact_cannon_base(struct MarioState *, u32, struct Object *);
+u32 interact_player(struct MarioState*, u32, struct Object*);
 u32 interact_igloo_barrier(struct MarioState *, u32, struct Object *);
 u32 interact_tornado(struct MarioState *, u32, struct Object *);
 u32 interact_whirlpool(struct MarioState *, u32, struct Object *);
@@ -113,6 +126,7 @@ static struct InteractionHandler sInteractionHandlers[] = {
     { INTERACT_CAP,            interact_cap },
     { INTERACT_GRABBABLE,      interact_grabbable },
     { INTERACT_TEXT,           interact_text },
+    { INTERACT_PLAYER,         interact_player },
 };
 
 static u32 sForwardKnockbackActions[][3] = {
@@ -129,13 +143,13 @@ static u32 sBackwardKnockbackActions[][3] = {
 
 static u8 sDisplayingDoorText = FALSE;
 static u8 sJustTeleported = FALSE;
-static u8 sPssSlideStarted = FALSE;
+u8 gPssSlideStarted = FALSE;
 
 /**
- * Returns the type of hat Mario is wearing.
+ * Returns the type of cap Mario is wearing.
  */
 u32 get_mario_cap_flag(struct Object *capObject) {
-    void *script = virtual_to_segmented(0x13, capObject->behavior);
+    const BehaviorScript *script = virtual_to_segmented(0x13, capObject->behavior);
 
     if (script == bhvNormalCap) {
         return MARIO_NORMAL_CAP;
@@ -149,6 +163,7 @@ u32 get_mario_cap_flag(struct Object *capObject) {
 
     return 0;
 }
+
 /**
  * Returns true if the passed in object has a moving angle yaw
  * in the angular range given towards Mario.
@@ -182,7 +197,17 @@ u32 determine_interaction(struct MarioState *m, struct Object *o) {
     u32 interaction = 0;
     u32 action = m->action;
 
-    if (action & ACT_FLAG_ATTACKING) {
+    interaction = smlua_get_action_interaction_type(m);
+
+    // hack: make water punch actually do something
+    if (interaction == 0 && m->action == ACT_WATER_PUNCH && o->oInteractType & INTERACT_PLAYER) {
+        s16 dYawToObject = mario_obj_angle_to_object(m, o) - m->faceAngle[1];
+        if (-0x2AAA <= dYawToObject && dYawToObject <= 0x2AAA) {
+            interaction = INT_PUNCH;
+        }
+    }
+
+    if (interaction == 0 && action & ACT_FLAG_ATTACKING) {
         if (action == ACT_PUNCHING || action == ACT_MOVE_PUNCHING || action == ACT_JUMP_KICK) {
             s16 dYawToObject = mario_obj_angle_to_object(m, o) - m->faceAngle[1];
 
@@ -277,23 +302,32 @@ u32 attack_object(struct Object *o, s32 interaction) {
 }
 
 void mario_stop_riding_object(struct MarioState *m) {
-    if (m->riddenObj != NULL) {
+    if (m->riddenObj != NULL && m->playerIndex == 0) {
         m->riddenObj->oInteractStatus = INT_STATUS_STOP_RIDING;
+        if (m->riddenObj->oSyncID != 0) {
+            network_send_object_reliability(m->riddenObj, TRUE);
+        }
         stop_shell_music();
         m->riddenObj = NULL;
     }
 }
 
 void mario_grab_used_object(struct MarioState *m) {
-    if (m->heldObj == NULL) {
+    if (m->usedObj == NULL || m->usedObj->oHeldState == HELD_HELD) { return; }
+    if (m->heldObj == NULL && m->usedObj != NULL) {
+        // prevent grabbing a non-grabbable object
+        if (!(m->usedObj->oInteractType & INTERACT_GRABBABLE)) { return; }
         m->heldObj = m->usedObj;
+        m->heldObj->heldByPlayerIndex = m->playerIndex;
         obj_set_held_state(m->heldObj, bhvCarrySomething3);
     }
 }
 
 void mario_drop_held_object(struct MarioState *m) {
+    if (m->playerIndex != 0) { return; }
+
     if (m->heldObj != NULL) {
-        if (m->heldObj->behavior == segmented_to_virtual(bhvKoopaShellUnderwater)) {
+        if (m->heldObj->behavior == segmented_to_virtual(smlua_override_behavior(bhvKoopaShellUnderwater))) {
             stop_shell_music();
         }
 
@@ -308,14 +342,20 @@ void mario_drop_held_object(struct MarioState *m) {
 
         m->heldObj->oMoveAngleYaw = m->faceAngle[1];
 
+        if (m->heldObj->oSyncID != 0) {
+            network_send_object(m->heldObj);
+        }
+
         m->heldObj = NULL;
     }
 }
 
 void mario_throw_held_object(struct MarioState *m) {
+    if (m->playerIndex != 0) { return; }
+
     if (m->heldObj != NULL) {
-        if (m->heldObj->behavior == segmented_to_virtual(bhvKoopaShellUnderwater)) {
-            stop_shell_music();
+        if (m->heldObj->behavior == segmented_to_virtual(smlua_override_behavior(bhvKoopaShellUnderwater))) {
+            if (m->playerIndex == 0) { stop_shell_music(); }
         }
 
         obj_set_held_state(m->heldObj, bhvCarrySomething5);
@@ -326,6 +366,10 @@ void mario_throw_held_object(struct MarioState *m) {
 
         m->heldObj->oMoveAngleYaw = m->faceAngle[1];
 
+        if (m->heldObj->oSyncID != 0) {
+            network_send_object(m->heldObj);
+        }
+
         m->heldObj = NULL;
     }
 }
@@ -334,25 +378,30 @@ void mario_stop_riding_and_holding(struct MarioState *m) {
     mario_drop_held_object(m);
     mario_stop_riding_object(m);
 
-    if (m->action == ACT_RIDING_HOOT) {
+    if (m->action == ACT_RIDING_HOOT && m->usedObj != NULL) {
         m->usedObj->oInteractStatus = 0;
         m->usedObj->oHootMarioReleaseTime = gGlobalTimer;
     }
 }
 
-u32 does_mario_have_hat(struct MarioState *m) {
-    return (m->flags & MARIO_CAP_FLAGS) == (MARIO_NORMAL_CAP | MARIO_CAP_ON_HEAD);
+u32 does_mario_have_normal_cap_on_head(struct MarioState *m) {
+    return (m->flags & (MARIO_CAPS | MARIO_CAP_ON_HEAD)) == (MARIO_NORMAL_CAP | MARIO_CAP_ON_HEAD);
 }
 
 void mario_blow_off_cap(struct MarioState *m, f32 capSpeed) {
+    if (m->playerIndex != 0) { return; }
     struct Object *capObject;
 
-    if (does_mario_have_hat(m)) {
+    if (does_mario_have_normal_cap_on_head(m)) {
         save_file_set_cap_pos(m->pos[0], m->pos[1], m->pos[2]);
 
         m->flags &= ~(MARIO_NORMAL_CAP | MARIO_CAP_ON_HEAD);
 
-        capObject = spawn_object(m->marioObj, MODEL_MARIOS_CAP, bhvNormalCap);
+        u8 capModel = m->character->capModelId;
+        capObject = spawn_object(m->marioObj, capModel, bhvNormalCap);
+        if (capObject == NULL) { return; }
+        capObject->globalPlayerIndex = gNetworkPlayers[m->playerIndex].globalIndex;
+        capObject->oBehParams = m->playerIndex + 1;
 
         capObject->oPosY += (m->action & ACT_FLAG_SHORT_HITBOX) ? 120.0f : 180.0f;
         capObject->oForwardVel = capSpeed;
@@ -361,26 +410,34 @@ void mario_blow_off_cap(struct MarioState *m, f32 capSpeed) {
         if (m->forwardVel < 0.0f) {
             capObject->oMoveAngleYaw = (s16)(capObject->oMoveAngleYaw + 0x8000);
         }
+
+        // set as it's own parent so we can spawn it over the network
+        capObject->parentObj = capObject;
+
+        struct Object* spawn_objects[] = { capObject };
+        u32 models[] = { capModel };
+        network_send_spawn_objects(spawn_objects, models, 1);
     }
 }
 
-u32 mario_lose_cap_to_enemy(u32 arg) {
+u32 mario_lose_cap_to_enemy(struct MarioState* m, u32 arg) {
+    if (m->playerIndex != 0) { return FALSE; }
     u32 wasWearingCap = FALSE;
 
-    if (does_mario_have_hat(gMarioState)) {
+    if (does_mario_have_normal_cap_on_head(m)) {
         save_file_set_flags(arg == 1 ? SAVE_FLAG_CAP_ON_KLEPTO : SAVE_FLAG_CAP_ON_UKIKI);
-        gMarioState->flags &= ~(MARIO_NORMAL_CAP | MARIO_CAP_ON_HEAD);
+        m->flags &= ~(MARIO_NORMAL_CAP | MARIO_CAP_ON_HEAD);
         wasWearingCap = TRUE;
     }
 
     return wasWearingCap;
 }
 
-void mario_retrieve_cap(void) {
-    mario_drop_held_object(gMarioState);
+void mario_retrieve_cap(struct MarioState* m) {
+    mario_drop_held_object(m);
     save_file_clear_flags(SAVE_FLAG_CAP_ON_KLEPTO | SAVE_FLAG_CAP_ON_UKIKI);
-    gMarioState->flags &= ~MARIO_CAP_ON_HEAD;
-    gMarioState->flags |= MARIO_NORMAL_CAP | MARIO_CAP_IN_HAND;
+    m->flags &= ~MARIO_CAP_ON_HEAD;
+    m->flags |= MARIO_NORMAL_CAP | MARIO_CAP_IN_HAND;
 }
 
 u32 able_to_grab_object(struct MarioState *m, UNUSED struct Object *o) {
@@ -406,7 +463,7 @@ struct Object *mario_get_collided_object(struct MarioState *m, u32 interactType)
     for (i = 0; i < m->marioObj->numCollidedObjs; i++) {
         object = m->marioObj->collidedObjs[i];
 
-        if (object->oInteractType == interactType) {
+        if (object != NULL && object->oInteractType == interactType) {
             return object;
         }
     }
@@ -416,12 +473,15 @@ struct Object *mario_get_collided_object(struct MarioState *m, u32 interactType)
 
 u32 mario_check_object_grab(struct MarioState *m) {
     u32 result = FALSE;
-    void *script;
+    const BehaviorScript *script;
+
+    if (m->playerIndex != 0) { return FALSE; }
+    if (m->interactObj == NULL || m->interactObj->oHeldState == HELD_HELD) { return FALSE; }
 
     if (m->input & INPUT_INTERACT_OBJ_GRABBABLE) {
         script = virtual_to_segmented(0x13, m->interactObj->behavior);
 
-        if (script == bhvBowser) {
+        if (script == smlua_override_behavior(bhvBowser)) {
             s16 facingDYaw = m->faceAngle[1] - m->interactObj->oMoveAngleYaw;
             if (facingDYaw >= -0x5555 && facingDYaw <= 0x5555) {
                 m->faceAngle[1] = m->interactObj->oMoveAngleYaw;
@@ -522,7 +582,7 @@ void bounce_off_object(struct MarioState *m, struct Object *o, f32 velY) {
 
 void hit_object_from_below(struct MarioState *m, UNUSED struct Object *o) {
     m->vel[1] = 0.0f;
-    set_camera_shake_from_hit(SHAKE_HIT_FROM_BELOW);
+    if (m->playerIndex == 0) { set_camera_shake_from_hit(SHAKE_HIT_FROM_BELOW); }
 }
 
 static u32 unused_determine_knockback_action(struct MarioState *m) {
@@ -556,6 +616,10 @@ static u32 unused_determine_knockback_action(struct MarioState *m) {
 }
 
 u32 determine_knockback_action(struct MarioState *m, UNUSED s32 arg) {
+    if (m->interactObj == NULL) {
+        return sForwardKnockbackActions[0][0];
+    }
+
     u32 bonkAction;
 
     s16 terrainIndex = 0; // 1 = air, 2 = water, 0 = default
@@ -601,12 +665,45 @@ u32 determine_knockback_action(struct MarioState *m, UNUSED s32 arg) {
         }
     }
 
+    f32 sign = 1.0f;
     if (-0x4000 <= facingDYaw && facingDYaw <= 0x4000) {
+        sign = -1.0f;
         m->forwardVel *= -1.0f;
         bonkAction = sBackwardKnockbackActions[terrainIndex][strengthIndex];
     } else {
         m->faceAngle[1] += 0x8000;
         bonkAction = sForwardKnockbackActions[terrainIndex][strengthIndex];
+    }
+
+    // set knockback very high when dealing with player attacks
+    if (m->interactObj != NULL && (m->interactObj->oInteractType & INTERACT_PLAYER) && terrainIndex != 2) {
+        f32 scaler = 1;
+        for (s32 i = 0; i < MAX_PLAYERS; i++) {
+            struct MarioState* m2 = &gMarioStates[i];
+            if (!is_player_active(m2)) { continue; }
+            if (m2->marioObj == NULL) { continue; }
+            if (m2->marioObj != m->interactObj) { continue; }
+            if (m2->action == ACT_JUMP_KICK) { scaler = 2; }
+            if (m2->flags & MARIO_METAL_CAP) { scaler *= 1.25f; }
+            break;
+        }
+        if (m->flags & MARIO_METAL_CAP) {
+            scaler *= 0.5f;
+            if (scaler < 1) { scaler = 1; }
+        }
+
+        f32 mag = scaler * (f32)gServerSettings.playerKnockbackStrength * sign;
+        m->forwardVel = mag;
+        if (sign > 0 && terrainIndex == 1) { mag *= -1.0f; }
+
+        m->vel[0] = -mag * sins(m->interactObj->oFaceAngleYaw);
+        m->vel[1] = (mag < 0) ? -mag : mag;
+        m->vel[2] = -mag * coss(m->interactObj->oFaceAngleYaw);
+        m->slideVelX = m->vel[0];
+        m->slideVelZ = m->vel[2];
+        m->knockbackTimer = 10;
+
+        m->faceAngle[1] = m->interactObj->oFaceAngleYaw + (sign == 1.0f ? 0 : 0x8000);
     }
 
     return bonkAction;
@@ -640,8 +737,12 @@ void push_mario_out_of_object(struct MarioState *m, struct Object *o, f32 paddin
         if (floor != NULL) {
             //! Doesn't update Mario's referenced floor (allows oob death when
             // an object pushes you into a steep slope while in a ground action)
+            //  <Fixed when gLevelValues.fixCollisionBugs != 0>
             m->pos[0] = newMarioX;
             m->pos[2] = newMarioZ;
+            if (gLevelValues.fixCollisionBugs) {
+                m->floorHeight = find_floor(m->pos[0], m->pos[1], m->pos[2], &m->floor);
+            }
         }
     }
 }
@@ -658,8 +759,8 @@ void bounce_back_from_attack(struct MarioState *m, u32 interaction) {
             mario_set_forward_vel(m, -48.0f);
         }
 
-        set_camera_shake_from_hit(SHAKE_ATTACK);
-        m->particleFlags |= PARTICLE_TRIANGLE;
+        if (m->playerIndex == 0) { set_camera_shake_from_hit(SHAKE_ATTACK); }
+        set_mario_particle_flags(m, PARTICLE_TRIANGLE, FALSE);
     }
 
     if (interaction & (INT_PUNCH | INT_KICK | INT_TRIP | INT_FAST_ATTACK_OR_SHELL)) {
@@ -677,6 +778,7 @@ u32 should_push_or_pull_door(struct MarioState *m, struct Object *o) {
 }
 
 u32 take_damage_from_interact_object(struct MarioState *m) {
+    if (m->interactObj == NULL) { return 0; }
     s32 shake;
     s32 damage = m->interactObj->oDamageOrCoinValue;
 
@@ -696,12 +798,17 @@ u32 take_damage_from_interact_object(struct MarioState *m) {
         damage = 0;
     }
 
+    // disable player-to-player damage if the server says so
+    if (m->interactObj != NULL && m->interactObj->oInteractType & INTERACT_PLAYER) {
+        if (gServerSettings.playerInteractions != PLAYER_INTERACTIONS_PVP) {
+            damage = 0;
+        }
+    }
+
     m->hurtCounter += 4 * damage;
 
-#ifdef VERSION_SH
-    queue_rumble_data(5, 80);
-#endif
-    set_camera_shake_from_hit(shake);
+    queue_rumble_data_mario(m, 5, 80);
+    if (m->playerIndex == 0) { set_camera_shake_from_hit(shake); }
     return damage;
 }
 
@@ -720,7 +827,7 @@ u32 take_damage_and_knock_back(struct MarioState *m, struct Object *o) {
         }
 
         if (o->oDamageOrCoinValue > 0) {
-            play_sound(SOUND_MARIO_ATTACKED, m->marioObj->header.gfx.cameraToObject);
+            play_character_sound(m, CHAR_SOUND_ATTACKED);
         }
 
         update_mario_sound_and_camera(m);
@@ -733,26 +840,34 @@ u32 take_damage_and_knock_back(struct MarioState *m, struct Object *o) {
 
 void reset_mario_pitch(struct MarioState *m) {
     if (m->action == ACT_WATER_JUMP || m->action == ACT_SHOT_FROM_CANNON || m->action == ACT_FLYING) {
-        set_camera_mode(m->area->camera, m->area->camera->defMode, 1);
+        if (m->playerIndex == 0) {
+            set_camera_mode(m->area->camera, m->area->camera->defMode, 1);
+        }
         m->faceAngle[0] = 0;
     }
 }
 
 u32 interact_coin(struct MarioState *m, UNUSED u32 interactType, struct Object *o) {
+    if (m != &gMarioStates[0]) {
+        // only collect locally
+        return FALSE;
+    }
+
     m->numCoins += o->oDamageOrCoinValue;
     m->healCounter += 4 * o->oDamageOrCoinValue;
 
     o->oInteractStatus = INT_STATUS_INTERACTED;
 
-    if (COURSE_IS_MAIN_COURSE(gCurrCourseNum) && m->numCoins - o->oDamageOrCoinValue < 100
-        && m->numCoins >= 100) {
-        bhv_spawn_star_no_level_exit(6);
+    if (COURSE_IS_MAIN_COURSE(gCurrCourseNum) && m->numCoins - o->oDamageOrCoinValue < gLevelValues.coinsRequiredForCoinStar
+        && m->numCoins >= gLevelValues.coinsRequiredForCoinStar) {
+        bhv_spawn_star_no_level_exit(m->marioObj, 6, FALSE);
     }
-#ifdef VERSION_SH
+
     if (o->oDamageOrCoinValue >= 2) {
-        queue_rumble_data(5, 80);
+        queue_rumble_data_mario(m, 5, 80);
     }
-#endif
+
+    network_send_collect_coin(o);
 
     return FALSE;
 }
@@ -764,16 +879,20 @@ u32 interact_water_ring(struct MarioState *m, UNUSED u32 interactType, struct Ob
 }
 
 u32 interact_star_or_key(struct MarioState *m, UNUSED u32 interactType, struct Object *o) {
+    // only allow for local player
+    if (m != &gMarioStates[0]) { return FALSE; }
+
     u32 starIndex;
     u32 starGrabAction = ACT_STAR_DANCE_EXIT;
     u32 noExit = (o->oInteractionSubtype & INT_SUBTYPE_NO_EXIT) != 0;
     u32 grandStar = (o->oInteractionSubtype & INT_SUBTYPE_GRAND_STAR) != 0;
 
+    u8 stayInLevelCommon = !(gCurrLevelNum == LEVEL_BOWSER_1 || gCurrLevelNum == LEVEL_BOWSER_2 || gCurrLevelNum == LEVEL_BOWSER_3);
+    if (stayInLevelCommon && gServerSettings.stayInLevelAfterStar) { noExit = TRUE; }
+
     if (m->health >= 0x100) {
         mario_stop_riding_and_holding(m);
-#ifdef VERSION_SH
-        queue_rumble_data(5, 80);
-#endif
+        queue_rumble_data_mario(m, 5, 80);
 
         if (!noExit) {
             m->hurtCounter = 0;
@@ -799,17 +918,29 @@ u32 interact_star_or_key(struct MarioState *m, UNUSED u32 interactType, struct O
             starGrabAction = ACT_FALL_AFTER_STAR_GRAB;
         }
 
-        spawn_object(o, MODEL_NONE, bhvStarKeyCollectionPuffSpawner);
+        for (s32 i = 0; i < MAX_PLAYERS; i++) {
+            struct MarioState* marioState = &gMarioStates[i];
+            if (!is_player_active(marioState)) { continue; }
+            if (marioState->marioObj == NULL) { continue; }
+            spawn_object(marioState->marioObj, MODEL_NONE, bhvStarKeyCollectionPuffSpawner);
+        }
 
         o->oInteractStatus = INT_STATUS_INTERACTED;
         m->interactObj = o;
         m->usedObj = o;
 
         starIndex = (o->oBehParams >> 24) & 0x1F;
-        save_file_collect_star_or_key(m->numCoins, starIndex);
 
-        m->numStars =
-            save_file_get_total_star_count(gCurrSaveFileNum - 1, COURSE_MIN - 1, COURSE_MAX - 1);
+        if (m == &gMarioStates[0]) {
+            // sync the star collection
+            network_send_collect_star(o, m->numCoins, starIndex);
+        }
+        save_file_collect_star_or_key(m->numCoins, starIndex, 0);
+
+        s32 numStars = save_file_get_total_star_count(gCurrSaveFileNum - 1, COURSE_MIN - 1, COURSE_MAX - 1);
+        for (s32 i = 0; i < MAX_PLAYERS; i++) {
+            gMarioStates[i].numStars = numStars;
+        }
 
         if (!noExit) {
             drop_queued_background_music();
@@ -819,11 +950,15 @@ u32 interact_star_or_key(struct MarioState *m, UNUSED u32 interactType, struct O
         play_sound(SOUND_MENU_STAR_SOUND, m->marioObj->header.gfx.cameraToObject);
 #ifndef VERSION_JP
         update_mario_sound_and_camera(m);
-        // func_802521A0
 #endif
 
         if (grandStar) {
             return set_mario_action(m, ACT_JUMBO_STAR_CUTSCENE, 0);
+        }
+        save_file_do_save(gCurrSaveFileNum - 1, TRUE);
+
+        if (noExit && gServerSettings.stayInLevelAfterStar == 2) {
+            return TRUE;
         }
 
         return set_mario_action(m, starGrabAction, noExit + 2 * grandStar);
@@ -833,6 +968,7 @@ u32 interact_star_or_key(struct MarioState *m, UNUSED u32 interactType, struct O
 }
 
 u32 interact_bbh_entrance(struct MarioState *m, UNUSED u32 interactType, struct Object *o) {
+    if (m->playerIndex != 0) { return FALSE; }
     if (m->action != ACT_BBH_ENTER_SPIN && m->action != ACT_BBH_ENTER_JUMP) {
         mario_stop_riding_and_holding(m);
 
@@ -852,6 +988,11 @@ u32 interact_bbh_entrance(struct MarioState *m, UNUSED u32 interactType, struct 
 
 u32 interact_warp(struct MarioState *m, UNUSED u32 interactType, struct Object *o) {
     u32 action;
+
+    if (m != &gMarioStates[0]) {
+        // don't do for remote players
+        return FALSE;
+    }
 
     if (o->oInteractionSubtype & INT_SUBTYPE_FADING_WARP) {
         action = m->action;
@@ -875,20 +1016,13 @@ u32 interact_warp(struct MarioState *m, UNUSED u32 interactType, struct Object *
             m->interactObj = o;
             m->usedObj = o;
 
-#ifdef VERSION_SH
             if (o->collisionData == segmented_to_virtual(warp_pipe_seg3_collision_03009AC8)) {
                 play_sound(SOUND_MENU_ENTER_PIPE, m->marioObj->header.gfx.cameraToObject);
-                queue_rumble_data(15, 80);
+                queue_rumble_data_mario(m, 15, 80);
             } else {
                 play_sound(SOUND_MENU_ENTER_HOLE, m->marioObj->header.gfx.cameraToObject);
-                queue_rumble_data(12, 80);
+                queue_rumble_data_mario(m, 12, 80);
             }
-#else
-            play_sound(o->collisionData == segmented_to_virtual(warp_pipe_seg3_collision_03009AC8)
-                           ? SOUND_MENU_ENTER_PIPE
-                           : SOUND_MENU_ENTER_HOLE,
-                       m->marioObj->header.gfx.cameraToObject);
-#endif
 
             mario_stop_riding_object(m);
             return set_mario_action(m, ACT_DISAPPEARED, (WARP_OP_WARP_OBJECT << 16) + 2);
@@ -898,21 +1032,50 @@ u32 interact_warp(struct MarioState *m, UNUSED u32 interactType, struct Object *
     return FALSE;
 }
 
+u32 display_door_dialog(struct MarioState *m, u32 actionArg) {
+    if (m != &gMarioStates[0]) { return FALSE; }
+    // ugly hack: save the last place we opened a dialog to prevent dialog spam
+    static f32 lastDialogPosition[3] = { 0 };
+    f32 dx = m->pos[0] - lastDialogPosition[0]; dx *= dx;
+    f32 dy = m->pos[1] - lastDialogPosition[1]; dy *= dy;
+    f32 dz = m->pos[2] - lastDialogPosition[2]; dz *= dz;
+    f32 dist = sqrt(dx + dy + dz);
+    if (dist < 300) { return FALSE; }
+    memcpy(lastDialogPosition, &m->pos[0], sizeof(f32) * 3);
+
+    return set_mario_action(m, ACT_READING_AUTOMATIC_DIALOG, actionArg);
+}
+
+u8 prevent_interact_door(struct MarioState* m, struct Object* o) {
+    // prevent multiple star/key unlocks on the same door
+    for (s32 i = 0; i < MAX_PLAYERS; i++) {
+        struct MarioState* m2 = &gMarioStates[i];
+        if (m2 == m) { continue; }
+        if (!is_player_active(m2)) { continue; }
+        Vec3f diff = { 0 };
+        vec3f_dif(diff, m->pos, m2->pos);
+        if (vec3f_length(diff) > 200 && m2->usedObj != o) { continue; }
+        if (m2->action == ACT_UNLOCKING_STAR_DOOR || m2->action == ACT_UNLOCKING_KEY_DOOR) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 u32 interact_warp_door(struct MarioState *m, UNUSED u32 interactType, struct Object *o) {
     u32 doorAction = 0;
     u32 saveFlags = save_file_get_flags();
     s16 warpDoorId = o->oBehParams >> 24;
     u32 actionArg;
 
+    if (prevent_interact_door(m, o)) { return FALSE; }
+
     if (m->action == ACT_WALKING || m->action == ACT_DECELERATING) {
         if (warpDoorId == 1 && !(saveFlags & SAVE_FLAG_UNLOCKED_UPSTAIRS_DOOR)) {
             if (!(saveFlags & SAVE_FLAG_HAVE_KEY_2)) {
-                if (!sDisplayingDoorText) {
-                    set_mario_action(m, ACT_READING_AUTOMATIC_DIALOG,
-                                     (saveFlags & SAVE_FLAG_HAVE_KEY_1) ? DIALOG_023 : DIALOG_022);
+                if (display_door_dialog(m, (saveFlags & SAVE_FLAG_HAVE_KEY_1) ? gBehaviorValues.dialogs.KeyDoor1HaveDialog : gBehaviorValues.dialogs.KeyDoor1DontHaveDialog)) {
+                    sDisplayingDoorText = TRUE;
                 }
-                sDisplayingDoorText = TRUE;
-
                 return FALSE;
             }
 
@@ -921,13 +1084,9 @@ u32 interact_warp_door(struct MarioState *m, UNUSED u32 interactType, struct Obj
 
         if (warpDoorId == 2 && !(saveFlags & SAVE_FLAG_UNLOCKED_BASEMENT_DOOR)) {
             if (!(saveFlags & SAVE_FLAG_HAVE_KEY_1)) {
-                if (!sDisplayingDoorText) {
-                    // Moat door skip was intended confirmed
-                    set_mario_action(m, ACT_READING_AUTOMATIC_DIALOG,
-                                     (saveFlags & SAVE_FLAG_HAVE_KEY_2) ? DIALOG_023 : DIALOG_022);
+                if (display_door_dialog(m, (saveFlags & SAVE_FLAG_HAVE_KEY_2) ? gBehaviorValues.dialogs.KeyDoor2HaveDialog : gBehaviorValues.dialogs.KeyDoor2DontHaveDialog)) {
+                    sDisplayingDoorText = TRUE;
                 }
-                sDisplayingDoorText = TRUE;
-
                 return FALSE;
             }
 
@@ -955,6 +1114,7 @@ u32 interact_warp_door(struct MarioState *m, UNUSED u32 interactType, struct Obj
 }
 
 u32 get_door_save_file_flag(struct Object *door) {
+    if (door == NULL) { return 0; }
     u32 saveFileFlag = 0;
     s16 requiredNumStars = door->oBehParams >> 24;
 
@@ -995,8 +1155,14 @@ u32 get_door_save_file_flag(struct Object *door) {
 }
 
 u32 interact_door(struct MarioState *m, UNUSED u32 interactType, struct Object *o) {
+    if (m->playerIndex != 0 && o == NULL) { return FALSE; }
     s16 requiredNumStars = o->oBehParams >> 24;
     s16 numStars = save_file_get_total_star_count(gCurrSaveFileNum - 1, COURSE_MIN - 1, COURSE_MAX - 1);
+
+    if (o->oAction != 0) { return FALSE; }
+
+    // prevent interacting with the same door as someone unlocking it
+    if (prevent_interact_door(m, o)) { return FALSE; }
 
     if (m->action == ACT_WALKING || m->action == ACT_DECELERATING) {
         if (numStars >= requiredNumStars) {
@@ -1024,33 +1190,40 @@ u32 interact_door(struct MarioState *m, UNUSED u32 interactType, struct Object *
 
             return set_mario_action(m, enterDoorAction, actionArg);
         } else if (!sDisplayingDoorText) {
-            u32 text = DIALOG_022 << 16;
+            u32 text = gBehaviorValues.dialogs.DoorNeedKeyDialog << 16;
 
             switch (requiredNumStars) {
                 case 1:
-                    text = DIALOG_024 << 16;
+                    text = gBehaviorValues.dialogs.DoorNeed1StarDialog << 16;
                     break;
                 case 3:
-                    text = DIALOG_025 << 16;
+                    text = gBehaviorValues.dialogs.DoorNeed3StarsDialog << 16;
                     break;
                 case 8:
-                    text = DIALOG_026 << 16;
+                    text = gBehaviorValues.dialogs.DoorNeed8StarsDialog << 16;
                     break;
                 case 30:
-                    text = DIALOG_027 << 16;
+                    text = gBehaviorValues.dialogs.DoorNeed30StarsDialog << 16;
                     break;
                 case 50:
-                    text = DIALOG_028 << 16;
+                    text = gBehaviorValues.dialogs.DoorNeed50StarsDialog << 16;
                     break;
                 case 70:
-                    text = DIALOG_029 << 16;
+                    text = gBehaviorValues.dialogs.DoorNeed70StarsDialog << 16;
                     break;
             }
 
             text += requiredNumStars - numStars;
 
-            sDisplayingDoorText = TRUE;
-            return set_mario_action(m, ACT_READING_AUTOMATIC_DIALOG, text);
+            if ((requiredNumStars == 70) || display_door_dialog(m, text)) {
+                if (requiredNumStars == 70) {
+                    m->interactObj = o;
+                    m->usedObj = o;
+                    set_mario_action(m, ACT_ENTERING_STAR_DOOR, should_push_or_pull_door(m, o));
+                }
+                sDisplayingDoorText = TRUE;
+                return TRUE;
+            }
         }
     } else if (m->action == ACT_IDLE && sDisplayingDoorText == TRUE && requiredNumStars == 70) {
         m->interactObj = o;
@@ -1062,12 +1235,215 @@ u32 interact_door(struct MarioState *m, UNUSED u32 interactType, struct Object *
 }
 
 u32 interact_cannon_base(struct MarioState *m, UNUSED u32 interactType, struct Object *o) {
+    if (o->oAction != 0) { return FALSE; }
+    if (m->playerIndex != 0) { return FALSE; }
+
     if (m->action != ACT_IN_CANNON) {
         mario_stop_riding_and_holding(m);
         o->oInteractStatus = INT_STATUS_INTERACTED;
+        o->oCannonPlayerIndex = 0;
         m->interactObj = o;
         m->usedObj = o;
         return set_mario_action(m, ACT_IN_CANNON, 0);
+    }
+
+    return FALSE;
+}
+
+static u8 resolve_player_collision(struct MarioState* m, struct MarioState* m2) {
+    // move player outside of other player
+    f32 extentY = m->marioObj->hitboxHeight;
+    f32 radius = m->marioObj->hitboxRadius * 2.0f;
+
+    f32* localTorso = m->marioBodyState->torsoPos;
+    f32* remoteTorso = m2->marioBodyState->torsoPos;
+
+    f32 marioRelY = localTorso[1] - remoteTorso[1];
+    if (marioRelY < 0) { marioRelY = -marioRelY; }
+    if (marioRelY >= extentY) { return FALSE; }
+
+
+    f32 marioRelX = localTorso[0] - remoteTorso[0];
+    f32 marioRelZ = localTorso[2] - remoteTorso[2];
+    f32 marioDist = sqrtf(sqr(marioRelX) + sqr(marioRelZ));
+
+    if (marioDist >= radius) { return FALSE; }
+
+    // bounce
+    u32 interaction = determine_interaction(m, m2->marioObj);
+    f32 aboveFloor = m2->pos[1] - m2->floorHeight;
+    if ((interaction & INT_HIT_FROM_ABOVE) && (aboveFloor < 1)) {
+        if (m2->playerIndex == 0) {
+            m2->squishTimer = max(m2->squishTimer, 4);
+        }
+        f32 velY;
+        if (m2->action == ACT_CROUCHING) {
+            mario_stop_riding_and_holding(m);
+            set_mario_action(m, ACT_TWIRLING, 0);
+            velY = fmax(fmin(100.0f, 30.0f + fabs(m->vel[1])), 80.0f);
+        } else if (m->action == ACT_JUMP) {
+            mario_stop_riding_and_holding(m);
+            set_mario_action(m, ACT_DOUBLE_JUMP, 0);
+            velY = fmax(fmin(55.0f, 15.0f + fabs(m->vel[1])), 35.0f);
+        } else if (m->action == ACT_DOUBLE_JUMP) {
+            mario_stop_riding_and_holding(m);
+            set_mario_action(m, (m->specialTripleJump && m->playerIndex == 0) ? ACT_SPECIAL_TRIPLE_JUMP : ACT_TRIPLE_JUMP, 0);
+            velY = fmax(fmin(60.0f, 20.0f + fabs(m->vel[1])), 40.0f);
+        } else {
+            mario_stop_riding_and_holding(m);
+            set_mario_action(m, ACT_JUMP, 0);
+            velY = fmax(fmin(50.0f, 15.0f + fabs(m->vel[1])), 30.0f);
+        }
+        bounce_off_object(m, m2->marioObj, velY);
+        queue_rumble_data_mario(m, 5, 80);
+        // don't do further interactions if we've hopped on top
+        return TRUE;
+    }
+
+    //! If this function pushes Mario out of bounds, it will trigger Mario's
+    //  oob failsafe
+    m->pos[0] += (radius - marioDist) / radius * marioRelX;
+    m->pos[2] += (radius - marioDist) / radius * marioRelZ;
+    m->marioBodyState->torsoPos[0] += (radius - marioDist) / radius * marioRelX;
+    m->marioBodyState->torsoPos[2] += (radius - marioDist) / radius * marioRelZ;
+    return FALSE;
+}
+
+u8 determine_player_damage_value(u32 interaction) {
+    if (interaction & INT_GROUND_POUND_OR_TWIRL) { return 3; }
+    if (interaction & INT_KICK) { return 2; }
+    return 1;
+}
+
+u8 player_is_sliding(struct MarioState* m) {
+    if (m->action & (ACT_FLAG_BUTT_OR_STOMACH_SLIDE | ACT_FLAG_DIVING)) {
+        return TRUE;
+    }
+
+    switch (m->action) {
+        case ACT_CROUCH_SLIDE:
+        case ACT_SLIDE_KICK_SLIDE:
+        case ACT_BUTT_SLIDE_AIR:
+        case ACT_HOLD_BUTT_SLIDE_AIR:
+            return TRUE;
+    }
+    return FALSE;
+}
+
+u8 passes_pvp_interaction_checks(struct MarioState* attacker, struct MarioState* victim) {
+    // attacked
+    u8 isInCutscene = ((attacker->action & ACT_GROUP_MASK) == ACT_GROUP_CUTSCENE) || ((victim->action & ACT_GROUP_MASK) == ACT_GROUP_CUTSCENE);
+    isInCutscene = isInCutscene || (attacker->action == ACT_IN_CANNON) || (victim->action == ACT_IN_CANNON);
+    u8 isAttackerInvulnerable = (attacker->action & ACT_FLAG_INVULNERABLE) || attacker->invincTimer != 0 || attacker->hurtCounter != 0;
+    u8 isInvulnerable = (victim->action & ACT_FLAG_INVULNERABLE) || victim->invincTimer != 0 || victim->hurtCounter != 0 || isInCutscene;
+    u8 isIgnoredAttack = (attacker->action == ACT_JUMP || attacker->action == ACT_DOUBLE_JUMP || attacker->action == ACT_LONG_JUMP || attacker->action == ACT_SIDE_FLIP);
+    u8 isVictimIntangible = (victim->action & ACT_FLAG_INTANGIBLE);
+    if (victim->knockbackTimer > 0) {
+        return false;
+    }
+
+    return (!isInvulnerable && !isIgnoredAttack && !isAttackerInvulnerable && !isVictimIntangible);
+}
+
+u32 interact_player(struct MarioState* m, UNUSED u32 interactType, struct Object* o) {
+    if (!is_player_active(m)) { return FALSE; }
+    if (gServerSettings.playerInteractions == PLAYER_INTERACTIONS_NONE) { return FALSE; }
+    if (m->action == ACT_JUMBO_STAR_CUTSCENE) { return FALSE; }
+
+    struct MarioState* m2 = NULL;
+    for (s32 i = 0; i < MAX_PLAYERS; i++) {
+        if (o == gMarioStates[i].marioObj) {
+            if (!is_player_active(&gMarioStates[i])) { return FALSE; }
+            m2 = &gMarioStates[i];
+            break;
+        }
+    }
+    if (m2 == NULL) { return FALSE; }
+    if (m2->action == ACT_JUMBO_STAR_CUTSCENE) { return FALSE; }
+
+    // vanish cap players can't interact
+    u32 vanishFlags = (MARIO_VANISH_CAP | MARIO_CAP_ON_HEAD);
+    if ((m->flags & vanishFlags) == vanishFlags) {
+        return FALSE;
+    }
+    if ((m2->flags & vanishFlags) == vanishFlags) {
+        return FALSE;
+    }
+
+    // don't do further interactions if we've hopped on top
+    if (resolve_player_collision(m, m2)) {
+        return FALSE;
+    }
+
+    // don't attack each other on level load
+    if (gCurrentArea == NULL || gCurrentArea->localAreaTimer < 60) {
+        return FALSE;
+    }
+
+    u32 interaction = determine_interaction(m, o);
+
+    if ((interaction & INT_ANY_ATTACK) && !(interaction & INT_HIT_FROM_ABOVE) && passes_pvp_interaction_checks(m, m2)) {
+        bool allow = true;
+        smlua_call_event_hooks_mario_params_ret_bool(HOOK_ALLOW_PVP_ATTACK, m, m2, &allow);
+        if (!allow) {
+            // Lua blocked the interaction
+            return false;
+        }
+
+        // determine if slide attack should be ignored
+        if ((interaction & INT_ATTACK_SLIDE) || player_is_sliding(m2)) {
+            // determine the difference in velocities
+            Vec3f velDiff;
+            vec3f_dif(velDiff, m->vel, m2->vel);
+
+            if (m->action == ACT_SLIDE_KICK_SLIDE || m->action == ACT_SLIDE_KICK) {
+                if (vec3f_length(m->vel) < 15) {
+                    return FALSE;
+                }
+            } else {
+                if (vec3f_length(m->vel) < 40) {
+                    // the difference vectors are not different enough, do not attack
+                    return FALSE;
+                }
+            }
+            if (vec3f_length(m2->vel) > vec3f_length(m->vel)) {
+                // the one being attacked is going faster, do not attack
+                return FALSE;
+            }
+        }
+
+        // determine if ground pound should be ignored
+        if (m->action == ACT_GROUND_POUND) {
+            // not moving down yet?
+            if (m->actionState == 0) { return FALSE; }
+            m2->squishTimer = max(m2->squishTimer, 20);
+        }
+
+        if (m2->playerIndex == 0) {
+            m2->interactObj = m->marioObj;
+            if (interaction & INT_KICK) {
+                if (m2->action == ACT_FIRST_PERSON) {
+                    // without this branch, the player will be stuck in first person
+                    raise_background_noise(2);
+                    set_camera_mode(m2->area->camera, -1, 1);
+                    m2->input &= ~INPUT_FIRST_PERSON;
+                }
+                set_mario_action(m2, ACT_FREEFALL, 0);
+            }
+            if (!(m2->flags & MARIO_METAL_CAP)) {
+                m->marioObj->oDamageOrCoinValue = determine_player_damage_value(interaction);
+                if (m->flags & MARIO_METAL_CAP) {
+                    m->marioObj->oDamageOrCoinValue *= 2;
+                }
+            }
+        }
+        m2->invincTimer = max(m2->invincTimer, 3);
+        take_damage_and_knock_back(m2, m->marioObj);
+        bounce_back_from_attack(m, interaction);
+        m2->interactObj = NULL;
+
+        smlua_call_event_hooks_mario_params(HOOK_ON_PVP_ATTACK, m, m2);
+        return FALSE;
     }
 
     return FALSE;
@@ -1098,10 +1474,9 @@ u32 interact_tornado(struct MarioState *m, UNUSED u32 interactType, struct Objec
         marioObj->oMarioTornadoYawVel = 0x400;
         marioObj->oMarioTornadoPosY = m->pos[1] - o->oPosY;
 
-        play_sound(SOUND_MARIO_WAAAOOOW, m->marioObj->header.gfx.cameraToObject);
-#ifdef VERSION_SH
-        queue_rumble_data(30, 60);
-#endif
+        play_character_sound(m, CHAR_SOUND_WAAAOOOW);
+        queue_rumble_data_mario(m, 30, 60);
+
         return set_mario_action(m, ACT_TORNADO_TWIRLING, m->action == ACT_TWIRLING);
     }
 
@@ -1121,10 +1496,9 @@ u32 interact_whirlpool(struct MarioState *m, UNUSED u32 interactType, struct Obj
 
         marioObj->oMarioWhirlpoolPosY = m->pos[1] - o->oPosY;
 
-        play_sound(SOUND_MARIO_WAAAOOOW, m->marioObj->header.gfx.cameraToObject);
-#ifdef VERSION_SH
-        queue_rumble_data(30, 60);
-#endif
+        play_character_sound(m, CHAR_SOUND_WAAAOOOW);
+        queue_rumble_data_mario(m, 30, 60);
+
         return set_mario_action(m, ACT_CAUGHT_IN_WHIRLPOOL, 0);
     }
 
@@ -1145,7 +1519,7 @@ u32 interact_strong_wind(struct MarioState *m, UNUSED u32 interactType, struct O
         m->forwardVel = -24.0f;
         m->vel[1] = 12.0f;
 
-        play_sound(SOUND_MARIO_WAAAOOOW, m->marioObj->header.gfx.cameraToObject);
+        play_character_sound(m, CHAR_SOUND_WAAAOOOW);
         update_mario_sound_and_camera(m);
         return set_mario_action(m, ACT_GETTING_BLOWN, 0);
     }
@@ -1158,9 +1532,8 @@ u32 interact_flame(struct MarioState *m, UNUSED u32 interactType, struct Object 
 
     if (!sInvulnerable && !(m->flags & MARIO_METAL_CAP) && !(m->flags & MARIO_VANISH_CAP)
         && !(o->oInteractionSubtype & INT_SUBTYPE_DELAY_INVINCIBILITY)) {
-#ifdef VERSION_SH
-        queue_rumble_data(5, 80);
-#endif
+        queue_rumble_data_mario(m, 5, 80);
+
         o->oInteractStatus = INT_STATUS_INTERACTED;
         m->interactObj = o;
 
@@ -1170,7 +1543,7 @@ u32 interact_flame(struct MarioState *m, UNUSED u32 interactType, struct Object 
         } else {
             m->marioObj->oMarioBurnTimer = 0;
             update_mario_sound_and_camera(m);
-            play_sound(SOUND_MARIO_ON_FIRE, m->marioObj->header.gfx.cameraToObject);
+            play_character_sound(m, CHAR_SOUND_ON_FIRE);
 
             if ((m->action & ACT_FLAG_AIR) && m->vel[1] <= 0.0f) {
                 burningAction = ACT_BURNING_FALL;
@@ -1193,7 +1566,7 @@ u32 interact_snufit_bullet(struct MarioState *m, UNUSED u32 interactType, struct
             m->interactObj = o;
             take_damage_from_interact_object(m);
 
-            play_sound(SOUND_MARIO_ATTACKED, m->marioObj->header.gfx.cameraToObject);
+            play_character_sound(m, CHAR_SOUND_ATTACKED);
             update_mario_sound_and_camera(m);
 
             return drop_and_set_mario_action(m, determine_knockback_action(m, o->oDamageOrCoinValue),
@@ -1220,6 +1593,7 @@ u32 interact_clam_or_bubba(struct MarioState *m, UNUSED u32 interactType, struct
     if (!(o->oInteractionSubtype & INT_SUBTYPE_DELAY_INVINCIBILITY)) {
         sDelayInvincTimer = TRUE;
     }
+
     return TRUE;
 }
 
@@ -1236,9 +1610,7 @@ u32 interact_bully(struct MarioState *m, UNUSED u32 interactType, struct Object 
     m->interactObj = o;
 
     if (interaction & INT_ATTACK_NOT_FROM_BELOW) {
-#ifdef VERSION_SH
-        queue_rumble_data(5, 80);
-#endif
+        queue_rumble_data_mario(m, 5, 80);
         push_mario_out_of_object(m, o, 5.0f);
 
         m->forwardVel = -16.0f;
@@ -1256,14 +1628,13 @@ u32 interact_bully(struct MarioState *m, UNUSED u32 interactType, struct Object 
         m->invincTimer = 2;
 
         update_mario_sound_and_camera(m);
-        play_sound(SOUND_MARIO_EEUH, m->marioObj->header.gfx.cameraToObject);
+        play_character_sound(m, CHAR_SOUND_EEUH);
         play_sound(SOUND_OBJ_BULLY_METAL, m->marioObj->header.gfx.cameraToObject);
 
         push_mario_out_of_object(m, o, 5.0f);
         drop_and_set_mario_action(m, bully_knock_back_mario(m), 0);
-#ifdef VERSION_SH
-        queue_rumble_data(5, 80);
-#endif
+        queue_rumble_data_mario(m, 5, 80);
+
         return TRUE;
     }
 
@@ -1279,10 +1650,8 @@ u32 interact_shock(struct MarioState *m, UNUSED u32 interactType, struct Object 
         m->interactObj = o;
 
         take_damage_from_interact_object(m);
-        play_sound(SOUND_MARIO_ATTACKED, m->marioObj->header.gfx.cameraToObject);
-#ifdef VERSION_SH
-        queue_rumble_data(70, 60);
-#endif
+        play_character_sound(m, CHAR_SOUND_ATTACKED);
+        queue_rumble_data_mario(m, 70, 60);
 
         if (m->action & (ACT_FLAG_SWIMMING | ACT_FLAG_METAL_WATER)) {
             return drop_and_set_mario_action(m, ACT_WATER_SHOCKED, 0);
@@ -1295,6 +1664,7 @@ u32 interact_shock(struct MarioState *m, UNUSED u32 interactType, struct Object 
     if (!(o->oInteractionSubtype & INT_SUBTYPE_DELAY_INVINCIBILITY)) {
         sDelayInvincTimer = TRUE;
     }
+
     return FALSE;
 }
 
@@ -1328,9 +1698,7 @@ u32 interact_hit_from_below(struct MarioState *m, UNUSED u32 interactType, struc
     }
 
     if (interaction & INT_ANY_ATTACK) {
-#ifdef VERSION_SH
-        queue_rumble_data(5, 80);
-#endif
+        queue_rumble_data_mario(m, 5, 80);
         attack_object(o, interaction);
         bounce_back_from_attack(m, interaction);
 
@@ -1343,7 +1711,7 @@ u32 interact_hit_from_below(struct MarioState *m, UNUSED u32 interactType, struc
                 bounce_off_object(m, o, 80.0f);
                 reset_mario_pitch(m);
 #ifndef VERSION_JP
-                play_sound(SOUND_MARIO_TWIRL_BOUNCE, m->marioObj->header.gfx.cameraToObject);
+                play_character_sound(m, CHAR_SOUND_TWIRL_BOUNCE);
 #endif
                 return drop_and_set_mario_action(m, ACT_TWIRLING, 0);
             } else {
@@ -1357,6 +1725,7 @@ u32 interact_hit_from_below(struct MarioState *m, UNUSED u32 interactType, struc
     if (!(o->oInteractionSubtype & INT_SUBTYPE_DELAY_INVINCIBILITY)) {
         sDelayInvincTimer = TRUE;
     }
+
     return FALSE;
 }
 
@@ -1369,9 +1738,7 @@ u32 interact_bounce_top(struct MarioState *m, UNUSED u32 interactType, struct Ob
     }
 
     if (interaction & INT_ATTACK_NOT_FROM_BELOW) {
-#ifdef VERSION_SH
-        queue_rumble_data(5, 80);
-#endif
+        queue_rumble_data_mario(m, 5, 80);
         attack_object(o, interaction);
         bounce_back_from_attack(m, interaction);
 
@@ -1380,7 +1747,7 @@ u32 interact_bounce_top(struct MarioState *m, UNUSED u32 interactType, struct Ob
                 bounce_off_object(m, o, 80.0f);
                 reset_mario_pitch(m);
 #ifndef VERSION_JP
-                play_sound(SOUND_MARIO_TWIRL_BOUNCE, m->marioObj->header.gfx.cameraToObject);
+                play_character_sound(m, CHAR_SOUND_TWIRL_BOUNCE);
 #endif
                 return drop_and_set_mario_action(m, ACT_TWIRLING, 0);
             } else {
@@ -1394,6 +1761,7 @@ u32 interact_bounce_top(struct MarioState *m, UNUSED u32 interactType, struct Ob
     if (!(o->oInteractionSubtype & INT_SUBTYPE_DELAY_INVINCIBILITY)) {
         sDelayInvincTimer = TRUE;
     }
+
     return FALSE;
 }
 
@@ -1410,6 +1778,7 @@ u32 interact_unknown_08(struct MarioState *m, UNUSED u32 interactType, struct Ob
     if (!(o->oInteractionSubtype & INT_SUBTYPE_DELAY_INVINCIBILITY)) {
         sDelayInvincTimer = TRUE;
     }
+
     return FALSE;
 }
 
@@ -1421,6 +1790,7 @@ u32 interact_damage(struct MarioState *m, UNUSED u32 interactType, struct Object
     if (!(o->oInteractionSubtype & INT_SUBTYPE_DELAY_INVINCIBILITY)) {
         sDelayInvincTimer = TRUE;
     }
+
     return FALSE;
 }
 
@@ -1450,6 +1820,17 @@ u32 interact_breakable(struct MarioState *m, UNUSED u32 interactType, struct Obj
 }
 
 u32 interact_koopa_shell(struct MarioState *m, UNUSED u32 interactType, struct Object *o) {
+    if (m->playerIndex != 0) { return FALSE; }
+
+    if (o->oInteractStatus & INT_STATUS_INTERACTED) {
+        return FALSE;
+    }
+
+    for (s32 i = 0; i < MAX_PLAYERS; i++) {
+        if (!is_player_active(&gMarioStates[i])) { continue; }
+        if (gMarioStates[i].riddenObj == o) { return FALSE; }
+    }
+
     if (!(m->action & ACT_FLAG_RIDING_SHELL)) {
         u32 interaction = determine_interaction(m, o);
 
@@ -1461,7 +1842,7 @@ u32 interact_koopa_shell(struct MarioState *m, UNUSED u32 interactType, struct O
 
             attack_object(o, interaction);
             update_mario_sound_and_camera(m);
-            play_shell_music();
+            if (m->playerIndex == 0) { play_shell_music(); }
             mario_drop_held_object(m);
 
             //! Puts Mario in ground action even when in air, making it easy to
@@ -1476,6 +1857,8 @@ u32 interact_koopa_shell(struct MarioState *m, UNUSED u32 interactType, struct O
 }
 
 u32 check_object_grab_mario(struct MarioState *m, UNUSED u32 interactType, struct Object *o) {
+    if (m != &gMarioStates[0]) { return false; }
+
     if ((!(m->action & (ACT_FLAG_AIR | ACT_FLAG_INVULNERABLE | ACT_FLAG_ATTACKING)) || !sInvulnerable)
         && (o->oInteractionSubtype & INT_SUBTYPE_GRABS_MARIO)) {
         if (object_facing_mario(m, o, 0x2AAA)) {
@@ -1487,10 +1870,9 @@ u32 check_object_grab_mario(struct MarioState *m, UNUSED u32 interactType, struc
             m->usedObj = o;
 
             update_mario_sound_and_camera(m);
-            play_sound(SOUND_MARIO_OOOF, m->marioObj->header.gfx.cameraToObject);
-#ifdef VERSION_SH
-            queue_rumble_data(5, 80);
-#endif
+            play_character_sound(m, CHAR_SOUND_OOOF);
+            queue_rumble_data_mario(m, 5, 80);
+            o->usingObj = m->marioObj;
             return set_mario_action(m, ACT_GRABBED, 0);
         }
     }
@@ -1539,9 +1921,7 @@ u32 interact_pole(struct MarioState *m, UNUSED u32 interactType, struct Object *
             marioObj->oMarioPoleYawVel = (s32)(m->forwardVel * 0x100 + 0x1000);
 #endif
             reset_mario_pitch(m);
-#ifdef VERSION_SH
-            queue_rumble_data(5, 80);
-#endif
+            queue_rumble_data_mario(m, 5, 80);
             return set_mario_action(m, ACT_GRAB_POLE_FAST, 0);
         }
     }
@@ -1552,18 +1932,19 @@ u32 interact_pole(struct MarioState *m, UNUSED u32 interactType, struct Object *
 u32 interact_hoot(struct MarioState *m, UNUSED u32 interactType, struct Object *o) {
     s32 actionId = m->action & ACT_ID_MASK;
 
+    if (m != &gMarioStates[0]) { return FALSE; }
+
     //! Can pause to advance the global timer without falling too far, allowing
     // you to regrab after letting go.
-    if (actionId >= 0x080 && actionId < 0x098
+    if (m->usedObj != NULL && actionId >= 0x080 && actionId < 0x098
         && (gGlobalTimer - m->usedObj->oHootMarioReleaseTime > 30)) {
         mario_stop_riding_and_holding(m);
         o->oInteractStatus = INT_STATUS_HOOT_GRABBED_BY_MARIO;
         m->interactObj = o;
         m->usedObj = o;
+        o->heldByPlayerIndex = 0;
 
-#ifdef VERSION_SH
-        queue_rumble_data(5, 80);
-#endif
+        queue_rumble_data_mario(m, 5, 80);
         update_mario_sound_and_camera(m);
         return set_mario_action(m, ACT_RIDING_HOOT, 0);
     }
@@ -1572,9 +1953,17 @@ u32 interact_hoot(struct MarioState *m, UNUSED u32 interactType, struct Object *
 }
 
 u32 interact_cap(struct MarioState *m, UNUSED u32 interactType, struct Object *o) {
+    // only allow for local
+    if (m != &gMarioStates[0]) { return FALSE; }
+
     u32 capFlag = get_mario_cap_flag(o);
     u16 capMusic = 0;
     u16 capTime = 0;
+
+    if (capFlag == MARIO_NORMAL_CAP) {
+        // refuse normal cap when already on head
+        if (m->flags & (MARIO_NORMAL_CAP | MARIO_CAP_ON_HEAD)) { return FALSE; }
+    }
 
     if (m->action != ACT_GETTING_BLOWN && capFlag != 0) {
         m->interactObj = o;
@@ -1585,17 +1974,17 @@ u32 interact_cap(struct MarioState *m, UNUSED u32 interactType, struct Object *o
 
         switch (capFlag) {
             case MARIO_VANISH_CAP:
-                capTime = 600;
+                capTime = gLevelValues.vanishCapDuration;
                 capMusic = SEQUENCE_ARGS(4, SEQ_EVENT_POWERUP);
                 break;
 
             case MARIO_METAL_CAP:
-                capTime = 600;
+                capTime = gLevelValues.metalCapDuration;
                 capMusic = SEQUENCE_ARGS(4, SEQ_EVENT_METAL_CAP);
                 break;
 
             case MARIO_WING_CAP:
-                capTime = 1800;
+                capTime = gLevelValues.wingCapDuration;
                 capMusic = SEQUENCE_ARGS(4, SEQ_EVENT_POWERUP);
                 break;
         }
@@ -1612,12 +2001,12 @@ u32 interact_cap(struct MarioState *m, UNUSED u32 interactType, struct Object *o
         }
 
         play_sound(SOUND_MENU_STAR_SOUND, m->marioObj->header.gfx.cameraToObject);
-        play_sound(SOUND_MARIO_HERE_WE_GO, m->marioObj->header.gfx.cameraToObject);
+        play_character_sound(m, CHAR_SOUND_HERE_WE_GO);
 
         if (capMusic != 0) {
             play_cap_music(capMusic);
         }
-
+        network_send_collect_item(o);
         return TRUE;
     }
 
@@ -1625,7 +2014,9 @@ u32 interact_cap(struct MarioState *m, UNUSED u32 interactType, struct Object *o
 }
 
 u32 interact_grabbable(struct MarioState *m, u32 interactType, struct Object *o) {
-    void *script = virtual_to_segmented(0x13, o->behavior);
+    const BehaviorScript *script = virtual_to_segmented(0x13, o->behavior);
+
+    if (m->playerIndex != 0) { return FALSE; }
 
     if (o->oInteractionSubtype & INT_SUBTYPE_KICKABLE) {
         u32 interaction = determine_interaction(m, o);
@@ -1638,6 +2029,7 @@ u32 interact_grabbable(struct MarioState *m, u32 interactType, struct Object *o)
 
     if ((o->oInteractionSubtype & INT_SUBTYPE_GRABS_MARIO)) {
         if (check_object_grab_mario(m, interactType, o)) {
+            if (o->oSyncID != 0) { network_send_object(o); }
             return TRUE;
         }
     }
@@ -1646,13 +2038,15 @@ u32 interact_grabbable(struct MarioState *m, u32 interactType, struct Object *o)
         if (!(o->oInteractionSubtype & INT_SUBTYPE_NOT_GRABBABLE)) {
             m->interactObj = o;
             m->input |= INPUT_INTERACT_OBJ_GRABBABLE;
+            if (o->oSyncID != 0) { network_send_object(o); }
             return TRUE;
         }
     }
 
-    if (script != bhvBowser) {
+    if (script != smlua_override_behavior(bhvBowser)) {
         push_mario_out_of_object(m, o, -5.0f);
     }
+
     return FALSE;
 }
 
@@ -1668,7 +2062,7 @@ u32 mario_can_talk(struct MarioState *m, u32 arg) {
             return TRUE;
         }
 
-        val6 = m->marioObj->header.gfx.unk38.animID;
+        val6 = m->marioObj->header.gfx.animInfo.animID;
 
         if (val6 == 0x0080 || val6 == 0x007F || val6 == 0x006C) {
             return TRUE;
@@ -1749,7 +2143,9 @@ void check_kick_or_punch_wall(struct MarioState *m) {
         detector[2] = m->pos[2] + 50.0f * coss(m->faceAngle[1]);
         detector[1] = m->pos[1];
 
-        if (resolve_and_return_wall_collisions(detector, 80.0f, 5.0f) != NULL) {
+        struct WallCollisionData wcd = { 0 };
+        resolve_and_return_wall_collisions_data(detector, 80.0f, 5.0f, &wcd);
+        if (wcd.numWalls > 0) {
             if (m->action != ACT_MOVE_PUNCHING || m->forwardVel >= 0.0f) {
                 if (m->action == ACT_PUNCHING) {
                     m->action = ACT_MOVE_PUNCHING;
@@ -1757,11 +2153,11 @@ void check_kick_or_punch_wall(struct MarioState *m) {
 
                 mario_set_forward_vel(m, -48.0f);
                 play_sound(SOUND_ACTION_HIT_2, m->marioObj->header.gfx.cameraToObject);
-                m->particleFlags |= PARTICLE_TRIANGLE;
+                set_mario_particle_flags(m, PARTICLE_TRIANGLE, FALSE);
             } else if (m->action & ACT_FLAG_AIR) {
                 mario_set_forward_vel(m, -16.0f);
                 play_sound(SOUND_ACTION_HIT_2, m->marioObj->header.gfx.cameraToObject);
-                m->particleFlags |= PARTICLE_TRIANGLE;
+                set_mario_particle_flags(m, PARTICLE_TRIANGLE, FALSE);
             }
         }
     }
@@ -1771,18 +2167,29 @@ void mario_process_interactions(struct MarioState *m) {
     sDelayInvincTimer = FALSE;
     sInvulnerable = (m->action & ACT_FLAG_INVULNERABLE) || m->invincTimer != 0;
 
-    if (!(m->action & ACT_FLAG_INTANGIBLE) && m->collidedObjInteractTypes != 0) {
+    if (!(m->action & ACT_FLAG_INTANGIBLE) && m->collidedObjInteractTypes != 0 && is_player_active(m)) {
         s32 i;
-        for (i = 0; i < 31; i++) {
+        for (i = 0; i < 32; i++) {
             u32 interactType = sInteractionHandlers[i].interactType;
+            if (m->playerIndex != 0 && interactType != (u32)INTERACT_PLAYER && interactType != (u32)INTERACT_POLE) {
+                // skip interactions for remote
+                continue;
+            }
             if (m->collidedObjInteractTypes & interactType) {
                 struct Object *object = mario_get_collided_object(m, interactType);
 
                 m->collidedObjInteractTypes &= ~interactType;
 
                 if (!(object->oInteractStatus & INT_STATUS_INTERACTED)) {
-                    if (sInteractionHandlers[i].handler(m, interactType, object)) {
-                        break;
+                    bool allow = true;
+                    smlua_call_event_hooks_interact_params_ret_bool(HOOK_ALLOW_INTERACT, m, object, interactType, &allow);
+                    if (allow) {
+                        if (sInteractionHandlers[i].handler(m, interactType, object)) {
+                            smlua_call_event_hooks_interact_params(HOOK_ON_INTERACT, m, object, interactType, true);
+                            break;
+                        } else {
+                            smlua_call_event_hooks_interact_params(HOOK_ON_INTERACT, m, object, interactType, false);
+                        }
                     }
                 }
             }
@@ -1802,19 +2209,48 @@ void mario_process_interactions(struct MarioState *m) {
         sDisplayingDoorText = FALSE;
     }
     if (!(m->marioObj->collidedObjInteractTypes & INTERACT_WARP)) {
-        sJustTeleported = FALSE;
+        if (m == &gMarioStates[0]) {
+            // limit to only local mario
+            sJustTeleported = FALSE;
+        }
     }
 }
 
 void check_death_barrier(struct MarioState *m) {
+    if (m->playerIndex != 0) { return; }
+
     if (m->pos[1] < m->floorHeight + 2048.0f) {
+        bool allowDeath = true;
+        smlua_call_event_hooks_mario_param_ret_bool(HOOK_ON_DEATH, m, &allowDeath);
+        if (!allowDeath) { return; }
+
+        if (mario_can_bubble(m)) {
+            switch (gCurrCourseNum) {
+                case COURSE_COTMC:    // (20) Cavern of the Metal Cap
+                case COURSE_TOTWC:    // (21) Tower of the Wing Cap
+                case COURSE_VCUTM:    // (22) Vanish Cap Under the Moat
+                case COURSE_WMOTR:    // (23) Winged Mario over the Rainbow
+                    break;
+                default:
+                    mario_set_bubbled(m);
+                    return;
+            }
+        }
+
+        if (m->action == ACT_BUBBLED) {
+            m->pos[1] = m->floorHeight + 2048.0f;
+            if (m->vel[1] < 0) { m->vel[1] = 0; }
+            return;
+        }
+
         if (level_trigger_warp(m, WARP_OP_WARP_FLOOR) == 20 && !(m->flags & MARIO_UNKNOWN_18)) {
-            play_sound(SOUND_MARIO_WAAAOOOW, m->marioObj->header.gfx.cameraToObject);
+            play_character_sound(m, CHAR_SOUND_WAAAOOOW);
         }
     }
 }
 
 void check_lava_boost(struct MarioState *m) {
+    if (m->action == ACT_BUBBLED || (Cheats.enabled && Cheats.godMode)) { return; }
     if (!(m->action & ACT_FLAG_RIDING_SHELL) && m->pos[1] < m->floorHeight + 10.0f) {
         if (!(m->flags & MARIO_METAL_CAP)) {
             m->hurtCounter += (m->flags & MARIO_CAP_ON_HEAD) ? 12 : 18;
@@ -1829,19 +2265,23 @@ void pss_begin_slide(UNUSED struct MarioState *m) {
     if (!(gHudDisplay.flags & HUD_DISPLAY_FLAG_TIMER)) {
         level_control_timer(TIMER_CONTROL_SHOW);
         level_control_timer(TIMER_CONTROL_START);
-        sPssSlideStarted = TRUE;
+        gPssSlideStarted = TRUE;
     }
 }
 
 void pss_end_slide(struct MarioState *m) {
     //! This flag isn't set on death or level entry, allowing double star spawn
-    if (sPssSlideStarted) {
+    if (gPssSlideStarted) {
         u16 slideTime = level_control_timer(TIMER_CONTROL_STOP);
-        if (slideTime < 630) {
-            m->marioObj->oBehParams = (1 << 24);
-            spawn_default_star(-6358.0f, -4300.0f, 4700.0f);
+        if (slideTime < gLevelValues.pssSlideStarTime) {
+            // PSS secret star uses oBehParams to spawn
+            s32 tmp = m->marioObj->oBehParams;
+            m->marioObj->oBehParams = (gLevelValues.pssSlideStarIndex << 24);
+            f32* starPos = gLevelValues.starPositions.PssSlideStarPos;
+            spawn_default_star(starPos[0], starPos[1], starPos[2]);
+            m->marioObj->oBehParams = tmp;
         }
-        sPssSlideStarted = FALSE;
+        gPssSlideStarted = FALSE;
     }
 }
 

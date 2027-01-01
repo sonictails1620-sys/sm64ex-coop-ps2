@@ -60,6 +60,15 @@ void bhv_hidden_blue_coin_loop(void) {
  * Update function for bhvBlueCoinSwitch.
  */
 void bhv_blue_coin_switch_loop(void) {
+    if (!sync_object_is_initialized(o->oSyncID)) {
+        sync_object_init(o, SYNC_DISTANCE_ONLY_EVENTS);
+        sync_object_init_field(o, &o->oAction);
+        sync_object_init_field(o, &o->oVelY);
+        sync_object_init_field(o, &o->oGravity);
+        sync_object_init_field(o, &o->oTimer);
+        sync_object_init_field(o, &o->oPosY);
+    }
+
     // The switch's model is 1/3 size.
     cur_obj_scale(3.0f);
 
@@ -68,7 +77,7 @@ void bhv_blue_coin_switch_loop(void) {
             // If Mario is on the switch and has ground-pounded,
             // recede and get ready to start ticking.
             if (gMarioObject->platform == o) {
-                if (gMarioStates->action == ACT_GROUND_POUND_LAND) {
+                if (gMarioStates[0].action == ACT_GROUND_POUND_LAND) {
                     // Set to BLUE_COIN_SWITCH_ACT_RECEDING
                     o->oAction++;
 
@@ -78,6 +87,7 @@ void bhv_blue_coin_switch_loop(void) {
                     o->oGravity = 0.0f;
 
                     cur_obj_play_sound_2(SOUND_GENERAL_SWITCH_DOOR_OPEN);
+                    network_send_object(o);
                 }
             }
 
@@ -111,9 +121,9 @@ void bhv_blue_coin_switch_loop(void) {
         case BLUE_COIN_SWITCH_ACT_TICKING:
             // Tick faster when the blue coins start blinking
             if (o->oTimer < 200) {
-                play_sound(SOUND_GENERAL2_SWITCH_TICK_FAST, gDefaultSoundArgs);
+                play_sound(SOUND_GENERAL2_SWITCH_TICK_FAST, gGlobalSoundSource);
             } else {
-                play_sound(SOUND_GENERAL2_SWITCH_TICK_SLOW, gDefaultSoundArgs);
+                play_sound(SOUND_GENERAL2_SWITCH_TICK_SLOW, gGlobalSoundSource);
             }
 
             // Delete the switch (which stops the sound) after the last coin is collected,

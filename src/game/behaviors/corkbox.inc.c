@@ -42,17 +42,40 @@ void bhv_respawner_loop(void) {
     struct Object *spawnedObject;
 
     if (!is_point_within_radius_of_mario(o->oPosX, o->oPosY, o->oPosZ, o->oRespawnerMinSpawnDist)) {
+        u32 syncID = o->oSyncID;
         spawnedObject = spawn_object(o, o->oRespawnerModelToRespawn, o->oRespawnerBehaviorToRespawn);
-        spawnedObject->oBehParams = o->oBehParams;
+        if (spawnedObject != NULL) {
+            spawnedObject->oBehParams = o->oBehParams;
+            spawnedObject->oSyncID = syncID;
+            sync_object_override_object(syncID, spawnedObject);
+        }
+        o->oSyncID = 0;
+
         o->activeFlags = ACTIVE_FLAG_DEACTIVATED;
     }
 }
 
 void create_respawner(s32 model, const BehaviorScript *behToSpawn, s32 minSpawnDist) {
+    if ((o->coopFlags & (COOP_OBJ_FLAG_LUA | COOP_OBJ_FLAG_NETWORK))) {
+        return;
+    }
+
     struct Object *respawner = spawn_object_abs_with_rot(o, 0, MODEL_NONE, bhvRespawner, o->oHomeX,
                                                          o->oHomeY, o->oHomeZ, 0, 0, 0);
-    respawner->oBehParams = o->oBehParams;
-    respawner->oRespawnerModelToRespawn = model;
-    respawner->oRespawnerMinSpawnDist = minSpawnDist;
-    respawner->oRespawnerBehaviorToRespawn = behToSpawn;
+    u32 syncID = o->oSyncID;
+    if (respawner != NULL) {
+        respawner->oBehParams = o->oBehParams;
+        respawner->oRespawnerModelToRespawn = model;
+        respawner->oRespawnerMinSpawnDist = minSpawnDist;
+        respawner->oRespawnerBehaviorToRespawn = behToSpawn;
+        respawner->oSyncID = syncID;
+    }
+
+    if (syncID < RESERVED_IDS_SYNC_OBJECT_OFFSET) {
+        if (respawner != NULL) {
+            sync_object_override_object(syncID, respawner);
+        }
+        o->oSyncID = 0;
+        o->oFlags |= OBJ_FLAG_PERSISTENT_RESPAWN; // pretty sure this is required
+    }
 }

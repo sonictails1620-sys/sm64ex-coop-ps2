@@ -31,6 +31,14 @@
 #include "save_file.h"
 #include "spawn_object.h"
 #include "spawn_sound.h"
+#include "hardcoded.h"
+#include "engine/surface_load.h"
+#include "pc/network/network.h"
+#include "pc/network/network_player.h"
+#include "pc/network/reservation_area.h"
+#include "pc/lua/utils/smlua_model_utils.h"
+#include "game/rng_position.h"
+#include "rumble_init.h"
 
 /**
  * @file obj_behaviors.c
@@ -68,9 +76,6 @@ s16 sPrevCheckMarioRoom = 0;
  */
 s8 sYoshiDead = FALSE;
 
-extern void *ccm_seg7_trajectory_snowman;
-extern void *inside_castle_seg7_trajectory_mips;
-
 /**
  * Resets yoshi as spawned/despawned upon new file select.
  * Possibly a function with stubbed code.
@@ -105,11 +110,16 @@ Gfx UNUSED *geo_obj_transparency_something(s32 callContext, struct GraphNode *no
         }
 
         gfxHead = alloc_display_list(3 * sizeof(Gfx));
+        if (gfxHead == NULL) { return NULL; }
         gfx = gfxHead;
-        obj->header.gfx.node.flags =
-            (obj->header.gfx.node.flags & 0xFF) | (GRAPH_NODE_TYPE_FUNCTIONAL | GRAPH_NODE_TYPE_400); // sets bits 8, 10 and zeros upper byte
+        if (obj != NULL) {
+            obj->header.gfx.node.flags =
+                (obj->header.gfx.node.flags & 0xFF) | (GRAPH_NODE_TYPE_FUNCTIONAL | GRAPH_NODE_TYPE_400);
+        }
 
-        gDPSetEnvColor(gfx++, 255, 255, 255, heldObject->oOpacity);
+        if (heldObject != NULL) {
+            gDPSetEnvColor(gfx++, 255, 255, 255, heldObject->oOpacity);
+        }
 
         gSPEndDisplayList(gfx);
     }
@@ -132,17 +142,20 @@ f32 absf_2(f32 f) {
  */
 void turn_obj_away_from_surface(f32 velX, f32 velZ, f32 nX, UNUSED f32 nY, f32 nZ, f32 *objYawX,
                             f32 *objYawZ) {
+    if (!objYawX || !objYawZ) { return; }
     *objYawX = (nZ * nZ - nX * nX) * velX / (nX * nX + nZ * nZ)
                - 2 * velZ * (nX * nZ) / (nX * nX + nZ * nZ);
+    if (isnan(*objYawX)) { *objYawX = 0; }
 
     *objYawZ = (nX * nX - nZ * nZ) * velZ / (nX * nX + nZ * nZ)
                - 2 * velX * (nX * nZ) / (nX * nX + nZ * nZ);
+    if (isnan(*objYawZ)) { *objYawZ = 0; }
 }
 
 /**
  * Finds any wall collisions, applies them, and turns away from the surface.
  */
-s32 obj_find_wall(f32 objNewX, f32 objY, f32 objNewZ, f32 objVelX, f32 objVelZ) {
+s8 obj_find_wall(f32 objNewX, f32 objY, f32 objNewZ, f32 objVelX, f32 objVelZ) {
     struct WallCollisionData hitbox;
     f32 wall_nX, wall_nY, wall_nZ, objVelXCopy, objVelZCopy, objYawX, objYawZ;
 
@@ -157,9 +170,15 @@ s32 obj_find_wall(f32 objNewX, f32 objY, f32 objNewZ, f32 objVelX, f32 objVelZ) 
         o->oPosY = hitbox.y;
         o->oPosZ = hitbox.z;
 
-        wall_nX = hitbox.walls[0]->normal.x;
-        wall_nY = hitbox.walls[0]->normal.y;
-        wall_nZ = hitbox.walls[0]->normal.z;
+        if (gLevelValues.fixCollisionBugs && hitbox.normalCount > 0) {
+            wall_nX = hitbox.normalAddition[0] / hitbox.normalCount;
+            wall_nY = hitbox.normalAddition[1] / hitbox.normalCount;
+            wall_nZ = hitbox.normalAddition[2] / hitbox.normalCount;
+        } else {
+            wall_nX = hitbox.walls[0]->normal.x;
+            wall_nY = hitbox.walls[0]->normal.y;
+            wall_nZ = hitbox.walls[0]->normal.z;
+        }
 
         objVelXCopy = objVelX;
         objVelZCopy = objVelZ;
@@ -177,7 +196,7 @@ s32 obj_find_wall(f32 objNewX, f32 objY, f32 objNewZ, f32 objVelX, f32 objVelZ) 
 /**
  * Turns an object away from steep floors, similarly to walls.
  */
-s32 turn_obj_away_from_steep_floor(struct Surface *objFloor, f32 floorY, f32 objVelX, f32 objVelZ) {
+s8 turn_obj_away_from_steep_floor(struct Surface *objFloor, f32 floorY, f32 objVelX, f32 objVelZ) {
     f32 floor_nX, floor_nY, floor_nZ, objVelXCopy, objVelZCopy, objYawX, objYawZ;
 
     if (objFloor == NULL) {
@@ -207,17 +226,18 @@ s32 turn_obj_away_from_steep_floor(struct Surface *objFloor, f32 floorY, f32 obj
  * Orients an object with the given normals, typically the surface under the object.
  */
 void obj_orient_graph(struct Object *obj, f32 normalX, f32 normalY, f32 normalZ) {
+    if (!obj) { return; }
     Vec3f objVisualPosition, surfaceNormals;
 
     Mat4 *throwMatrix;
 
     // Passes on orienting certain objects that shouldn't be oriented, like boulders.
-    if (sOrientObjWithFloor == FALSE) {
+    if (!sOrientObjWithFloor) {
         return;
     }
 
     // Passes on orienting billboard objects, i.e. coins, trees, etc.
-    if ((obj->header.gfx.node.flags & GRAPH_RENDER_BILLBOARD) != 0) {
+    if ((obj->header.gfx.node.flags & GRAPH_RENDER_BILLBOARD) && !(obj->header.gfx.sharedChild && obj->header.gfx.sharedChild->extraFlags & GRAPH_EXTRA_FORCE_3D)) {
         return;
     }
 
@@ -243,6 +263,7 @@ void obj_orient_graph(struct Object *obj, f32 normalX, f32 normalY, f32 normalZ)
  * Determines an object's forward speed multiplier.
  */
 void calc_obj_friction(f32 *objFriction, f32 floor_nY) {
+    if (!objFriction) { return; }
     if (floor_nY < 0.2 && o->oFriction < 0.9999) {
         *objFriction = 0;
     } else {
@@ -254,6 +275,7 @@ void calc_obj_friction(f32 *objFriction, f32 floor_nY) {
  * Updates an objects speed for gravity and updates Y position.
  */
 void calc_new_obj_vel_and_pos_y(struct Surface *objFloor, f32 objFloorY, f32 objVelX, f32 objVelZ) {
+    if (!objFloor) { return; }
     f32 floor_nX = objFloor->normal.x;
     f32 floor_nY = objFloor->normal.y;
     f32 floor_nZ = objFloor->normal.z;
@@ -312,6 +334,7 @@ void calc_new_obj_vel_and_pos_y(struct Surface *objFloor, f32 objFloorY, f32 obj
 
 void calc_new_obj_vel_and_pos_y_underwater(struct Surface *objFloor, f32 floorY, f32 objVelX, f32 objVelZ,
                                     f32 waterY) {
+    if (!objFloor) { return; }
     f32 floor_nX = objFloor->normal.x;
     f32 floor_nY = objFloor->normal.y;
     f32 floor_nZ = objFloor->normal.z;
@@ -420,7 +443,7 @@ s16 object_step(void) {
     f32 objZ = o->oPosZ;
 
     f32 floorY;
-    f32 waterY = -10000.0;
+    f32 waterY = gLevelValues.floorLowerLimitMisc;
 
     f32 objVelX = o->oForwardVel * sins(o->oMoveAngleYaw);
     f32 objVelZ = o->oForwardVel * coss(o->oMoveAngleYaw);
@@ -482,6 +505,7 @@ s16 object_step_without_floor_orient(void) {
  * position.
  */
 void obj_move_xyz_using_fvel_and_yaw(struct Object *obj) {
+    if (!obj) { return; }
     o->oVelX = obj->oForwardVel * sins(obj->oMoveAngleYaw);
     o->oVelZ = obj->oForwardVel * coss(obj->oMoveAngleYaw);
 
@@ -493,23 +517,172 @@ void obj_move_xyz_using_fvel_and_yaw(struct Object *obj) {
 /**
  * Checks if a point is within distance from Mario's graphical position. Test is exclusive.
  */
-s32 is_point_within_radius_of_mario(f32 x, f32 y, f32 z, s32 dist) {
-    f32 mGfxX = gMarioObject->header.gfx.pos[0];
-    f32 mGfxY = gMarioObject->header.gfx.pos[1];
-    f32 mGfxZ = gMarioObject->header.gfx.pos[2];
+s8 is_point_within_radius_of_mario(f32 x, f32 y, f32 z, s32 dist) {
+    for (s32 i = 0; i < MAX_PLAYERS; i++) {
+        if (!is_player_active(&gMarioStates[i])) { continue; }
+        struct Object* player = gMarioStates[i].marioObj;
+        f32 mGfxX = player->header.gfx.pos[0];
+        f32 mGfxY = player->header.gfx.pos[1];
+        f32 mGfxZ = player->header.gfx.pos[2];
 
-    if ((x - mGfxX) * (x - mGfxX) + (y - mGfxY) * (y - mGfxY) + (z - mGfxZ) * (z - mGfxZ)
-        < (f32)(dist * dist)) {
-        return TRUE;
+        if ((x - mGfxX) * (x - mGfxX) + (y - mGfxY) * (y - mGfxY) + (z - mGfxZ) * (z - mGfxZ)
+            < (f32)(dist * dist)) {
+            return TRUE;
+        }
     }
 
     return FALSE;
 }
 
+u8 is_player_active(struct MarioState* m) {
+    if (!m) { return FALSE; }
+    if (gNetworkType == NT_NONE && m == &gMarioStates[0]) { return TRUE; }
+    if (m->action == ACT_BUBBLED) { return FALSE; }
+    struct NetworkPlayer* np = &gNetworkPlayers[m->playerIndex];
+    if (np == gNetworkPlayerServer && gServerSettings.headlessServer) { return FALSE; }
+    if (np->type != NPT_LOCAL) {
+        if (!np->connected) { return FALSE; }
+        if (gNetworkPlayerLocal == NULL) { return FALSE; }
+        bool levelAreaMismatch =
+            (np->currCourseNum   != gNetworkPlayerLocal->currCourseNum
+            || np->currActNum    != gNetworkPlayerLocal->currActNum
+            || np->currLevelNum  != gNetworkPlayerLocal->currLevelNum
+            || np->currAreaIndex != gNetworkPlayerLocal->currAreaIndex);
+        if (levelAreaMismatch) { return FALSE; }
+    }
+    return TRUE;
+}
+
+u8 is_other_player_active(void) {
+    for (s32 i = 1; i < MAX_PLAYERS; i++) {
+        struct MarioState *m = &gMarioStates[i];
+        if (is_player_active(m)) { return TRUE; }
+    }
+    return FALSE;
+}
+
+u8 is_player_in_local_area(struct MarioState* m) {
+    if (!m) { return FALSE; }
+    if (gNetworkType == NT_NONE && m == &gMarioStates[0]) { return TRUE; }
+    struct NetworkPlayer* np = &gNetworkPlayers[m->playerIndex];
+    if (np == gNetworkPlayerServer && gServerSettings.headlessServer) { return FALSE; }
+    if (np->type != NPT_LOCAL) {
+        if (!np->connected) { return FALSE; }
+        if (gNetworkPlayerLocal == NULL) { return FALSE; }
+        bool levelAreaMismatch =
+            (np->currCourseNum   != gNetworkPlayerLocal->currCourseNum
+            || np->currActNum    != gNetworkPlayerLocal->currActNum
+            || np->currLevelNum  != gNetworkPlayerLocal->currLevelNum
+            || np->currAreaIndex != gNetworkPlayerLocal->currAreaIndex);
+        if (levelAreaMismatch) { return FALSE; }
+    }
+    return TRUE;
+}
+
+/**
+ * Returns closest MarioState
+ */
+struct MarioState* nearest_mario_state_to_object(struct Object *obj) {
+    if (!obj) { return NULL; }
+    struct MarioState* nearest = NULL;
+    f32 nearestDist = 0;
+    u8 checkActive = TRUE;
+    do {
+        for (s32 i = 0; i < MAX_PLAYERS; i++) {
+            if (gMarioStates[i].marioObj == obj) { continue; }
+            if (checkActive && !is_player_active(&gMarioStates[i])) { continue; }
+            float dist = dist_between_objects(obj, gMarioStates[i].marioObj);
+            if (nearest == NULL || dist < nearestDist) {
+                nearest = &gMarioStates[i];
+                nearestDist = dist;
+            }
+        }
+        if (!checkActive) { break; }
+        checkActive = FALSE;
+    } while (nearest == NULL);
+
+    if (nearest == NULL) {
+        nearest = &gMarioStates[0];
+    }
+
+    return nearest;
+}
+
+/**
+ * Returns closest marioObj
+ */
+struct Object* nearest_player_to_object(struct Object *obj) {
+    if (!obj) { return NULL; }
+    struct MarioState* nearest = nearest_mario_state_to_object(obj);
+    if (nearest == NULL) { return NULL; }
+    return nearest->marioObj;
+}
+
+/**
+ * Returns closest MarioState that's interacting with the object.
+ */
+struct MarioState *nearest_interacting_mario_state_to_object(struct Object *obj) {
+    if (!obj) { return NULL; }
+    struct MarioState *nearest = NULL;
+    f32 nearestDist = 0;
+    u8 checkActive = TRUE;
+    do {
+        for (s32 i = 0; i < MAX_PLAYERS; i++) {
+            if (gMarioStates[i].marioObj == obj) { continue; }
+            if (gMarioStates[i].interactObj != obj) { continue; }
+            if (checkActive && !is_player_active(&gMarioStates[i])) { continue; }
+            float dist = dist_between_objects(obj, gMarioStates[i].marioObj);
+            if (nearest == NULL || dist < nearestDist) {
+                nearest = &gMarioStates[i];
+                nearestDist = dist;
+            }
+        }
+        if (!checkActive) { break; }
+        checkActive = FALSE;
+    } while (nearest == NULL);
+
+    if (nearest == NULL) {
+        nearest = &gMarioStates[0];
+    }
+
+    return nearest;
+}
+
+/**
+ * Returns closest marioObj that's interacting with the object.
+ */
+struct Object *nearest_interacting_player_to_object(struct Object *obj) {
+    if (!obj) { return NULL; }
+    struct MarioState *nearest = nearest_interacting_mario_state_to_object(obj);
+    if (!nearest) { return NULL; }
+    return nearest->marioObj;
+}
+
+/**
+ * Returns whether or not the MarioState is the closet MarioState
+ * to the object. 
+ */
+u8 is_nearest_mario_state_to_object(struct MarioState *m, struct Object *obj) {
+    if (m == NULL || obj == NULL) { return FALSE; }
+    struct MarioState *nearest = nearest_mario_state_to_object(obj);
+    return m == nearest;
+}
+
+/**
+ * Returns whether or not the player is the closet player
+ * to the object. 
+ */
+u8 is_nearest_player_to_object(struct Object *m, struct Object *obj) {
+    if (m == NULL || obj == NULL) { return FALSE; }
+    struct MarioState *nearest = nearest_mario_state_to_object(obj);
+    return m == nearest->marioObj;
+}
+
 /**
  * Checks whether a point is within distance of a given point. Test is exclusive.
  */
-s32 is_point_close_to_object(struct Object *obj, f32 x, f32 y, f32 z, s32 dist) {
+s8 is_point_close_to_object(struct Object *obj, f32 x, f32 y, f32 z, s32 dist) {
+    if (!obj) { return FALSE; }
     f32 objX = obj->oPosX;
     f32 objY = obj->oPosY;
     f32 objZ = obj->oPosZ;
@@ -526,11 +699,9 @@ s32 is_point_close_to_object(struct Object *obj, f32 x, f32 y, f32 z, s32 dist) 
  * Sets an object as visible if within a certain distance of Mario's graphical position.
  */
 void set_object_visibility(struct Object *obj, s32 dist) {
-    f32 objX = obj->oPosX;
-    f32 objY = obj->oPosY;
-    f32 objZ = obj->oPosZ;
-
-    if (is_point_within_radius_of_mario(objX, objY, objZ, dist) == TRUE) {
+    if (!obj) { return; }
+    s32 distanceToPlayer = dist_between_objects(obj, gMarioStates[0].marioObj);
+    if (distanceToPlayer < dist * draw_distance_scalar()) {
         obj->header.gfx.node.flags &= ~GRAPH_RENDER_INVISIBLE;
     } else {
         obj->header.gfx.node.flags |= GRAPH_RENDER_INVISIBLE;
@@ -540,7 +711,8 @@ void set_object_visibility(struct Object *obj, s32 dist) {
 /**
  * Turns an object towards home if Mario is not near to it.
  */
-s32 obj_return_home_if_safe(struct Object *obj, f32 homeX, f32 y, f32 homeZ, s32 dist) {
+s8 obj_return_home_if_safe(struct Object *obj, f32 homeX, f32 y, f32 homeZ, s32 dist) {
+    if (!obj) { return FALSE; }
     f32 homeDistX = homeX - obj->oPosX;
     f32 homeDistZ = homeZ - obj->oPosZ;
     s16 angleTowardsHome = atan2s(homeDistZ, homeDistX);
@@ -558,6 +730,7 @@ s32 obj_return_home_if_safe(struct Object *obj, f32 homeX, f32 y, f32 homeZ, s32
  * Randomly displaces an objects home if RNG says to, and turns the object towards its home.
  */
 void obj_return_and_displace_home(struct Object *obj, f32 homeX, UNUSED f32 homeY, f32 homeZ, s32 baseDisp) {
+    if (!obj) { return; }
     s16 angleToNewHome;
     f32 homeDistX, homeDistZ;
 
@@ -576,7 +749,7 @@ void obj_return_and_displace_home(struct Object *obj, f32 homeX, UNUSED f32 home
  * A series of checks using sin and cos to see if a given angle is facing in the same direction
  * of a given angle, within a certain range.
  */
-s32 obj_check_if_facing_toward_angle(u32 base, u32 goal, s16 range) {
+s8 obj_check_if_facing_toward_angle(u32 base, u32 goal, s16 range) {
     s16 dAngle = (u16) goal - (u16) base;
 
     if (((f32) sins(-range) < (f32) sins(dAngle)) && ((f32) sins(dAngle) < (f32) sins(range))
@@ -590,7 +763,7 @@ s32 obj_check_if_facing_toward_angle(u32 base, u32 goal, s16 range) {
 /**
  * Finds any wall collisions and returns what the displacement vector would be.
  */
-s32 obj_find_wall_displacement(Vec3f dist, f32 x, f32 y, f32 z, f32 radius) {
+s8 obj_find_wall_displacement(Vec3f dist, f32 x, f32 y, f32 z, f32 radius) {
     struct WallCollisionData hitbox;
     UNUSED u8 filler[0x20];
 
@@ -615,21 +788,27 @@ s32 obj_find_wall_displacement(Vec3f dist, f32 x, f32 y, f32 z, f32 radius) {
  * with a random forward velocity, y velocity, and direction.
  */
 void obj_spawn_yellow_coins(struct Object *obj, s8 nCoins) {
+    if (!obj) { return; }
     struct Object *coin;
     s8 count;
 
+    rng_position_init(o->oPosX, o->oPosY, o->oPosZ);
     for (count = 0; count < nCoins; count++) {
         coin = spawn_object(obj, MODEL_YELLOW_COIN, bhvMovingYellowCoin);
-        coin->oForwardVel = random_float() * 20;
-        coin->oVelY = random_float() * 40 + 20;
-        coin->oMoveAngleYaw = random_u16();
+        if (coin != NULL) {
+            coin->oForwardVel = random_float() * 20;
+            coin->oVelY = random_float() * 40 + 20;
+            coin->oMoveAngleYaw = random_u16();
+        }
     }
+    rng_position_finish();
 }
 
 /**
  * Controls whether certain objects should flicker/when to despawn.
  */
-s32 obj_flicker_and_disappear(struct Object *obj, s16 lifeSpan) {
+s8 obj_flicker_and_disappear(struct Object *obj, s16 lifeSpan) {
+    if (!obj) { return FALSE; }
     if (obj->oTimer < lifeSpan) {
         return FALSE;
     }
@@ -678,19 +857,22 @@ s8 current_mario_room_check(s16 room) {
 /**
  * Triggers dialog when Mario is facing an object and controls it while in the dialog.
  */
-s16 trigger_obj_dialog_when_facing(s32 *inDialog, s16 dialogID, f32 dist, s32 actionArg) {
+s16 trigger_obj_dialog_when_facing(struct MarioState* m, s32 *inDialog, s16 dialogID, f32 dist, s32 actionArg, u8 (*inContinueDialogFunction)(void)) {
+    if (!m || !inDialog) { return 0; }
     s16 dialogueResponse;
 
-    if ((is_point_within_radius_of_mario(o->oPosX, o->oPosY, o->oPosZ, (s32) dist) == 1
-         && obj_check_if_facing_toward_angle(o->oFaceAngleYaw, gMarioObject->header.gfx.angle[1] + 0x8000, 0x1000) == 1
-         && obj_check_if_facing_toward_angle(o->oMoveAngleYaw, o->oAngleToMario, 0x1000) == 1)
+    s32 angleToPlayer = obj_angle_to_object(o, m->marioObj);
+
+    if ((is_point_within_radius_of_mario(o->oPosX, o->oPosY, o->oPosZ, (s32) dist) == TRUE
+         && obj_check_if_facing_toward_angle(o->oFaceAngleYaw, m->marioObj->header.gfx.angle[1] + 0x8000, 0x1000) == TRUE
+         && obj_check_if_facing_toward_angle(o->oMoveAngleYaw, angleToPlayer, 0x1000) == TRUE)
         || (*inDialog == 1)) {
         *inDialog = 1;
 
-        if (set_mario_npc_dialog(actionArg) == 2) { //If Mario is speaking.
+        if (set_mario_npc_dialog(m, actionArg, inContinueDialogFunction) == 2) { //If Mario is speaking.
             dialogueResponse = cutscene_object_with_dialog(CUTSCENE_DIALOG, o, dialogID);
             if (dialogueResponse != 0) {
-                set_mario_npc_dialog(0);
+                set_mario_npc_dialog(m, 0, NULL);
                 *inDialog = 0;
                 return dialogueResponse;
             }
@@ -709,8 +891,7 @@ void obj_check_floor_death(s16 collisionFlags, struct Surface *floor) {
         return;
     }
 
-    if ((collisionFlags & OBJ_COL_FLAG_GROUNDED) == 1)
-    {
+    if ((collisionFlags & OBJ_COL_FLAG_GROUNDED) == OBJ_COL_FLAG_GROUNDED) {
         switch (floor->type) {
             case SURFACE_BURNING:
                 o->oAction = OBJ_ACT_LAVA_DEATH;
@@ -729,7 +910,7 @@ void obj_check_floor_death(s16 collisionFlags, struct Surface *floor) {
  * Controls an object dying in lava by creating smoke, sinking the object, playing
  * audio, and eventually despawning it. Returns TRUE when the obj is dead.
  */
-s32 obj_lava_death(void) {
+s8 obj_lava_death(void) {
     struct Object *deathSmoke;
 
     if (o->oTimer >= 31) {
@@ -743,10 +924,12 @@ s32 obj_lava_death(void) {
     if ((o->oTimer % 8) == 0) {
         cur_obj_play_sound_2(SOUND_OBJ_BULLY_EXPLODE_2);
         deathSmoke = spawn_object(o, MODEL_SMOKE, bhvBobombBullyDeathSmoke);
-        deathSmoke->oPosX += random_float() * 20.0f;
-        deathSmoke->oPosY += random_float() * 20.0f;
-        deathSmoke->oPosZ += random_float() * 20.0f;
-        deathSmoke->oForwardVel = random_float() * 10.0f;
+        if (deathSmoke != NULL) {
+            deathSmoke->oPosX += random_float() * 20.0f;
+            deathSmoke->oPosY += random_float() * 20.0f;
+            deathSmoke->oPosZ += random_float() * 20.0f;
+            deathSmoke->oForwardVel = random_float() * 10.0f;
+        }
     }
 
     return FALSE;
@@ -757,12 +940,8 @@ s32 obj_lava_death(void) {
  */
 void spawn_orange_number(s8 behParam, s16 relX, s16 relY, s16 relZ) {
     struct Object *orangeNumber;
-
-    if (behParam >= 10) {
-        return;
-    }
-
     orangeNumber = spawn_object_relative(behParam, relX, relY, relZ, o, MODEL_NUMBER, bhvOrangeNumber);
+    if (orangeNumber == NULL) { return; }
     orangeNumber->oPosY += 25.0f;
 }
 
@@ -775,7 +954,7 @@ s8 sDebugTimer = 0;
 /**
  * Unused presumably debug function that tracks for a sequence of inputs.
  */
-s32 UNUSED debug_sequence_tracker(s16 debugInputSequence[]) {
+s8 UNUSED debug_sequence_tracker(s16 debugInputSequence[]) {
     // If end of sequence reached, return true.
     if (debugInputSequence[sDebugSequenceTracker] == 0) {
         sDebugSequenceTracker = 0;
@@ -783,11 +962,11 @@ s32 UNUSED debug_sequence_tracker(s16 debugInputSequence[]) {
     }
 
     // If the third controller button pressed is next in sequence, reset timer and progress to next value.
-    if ((debugInputSequence[sDebugSequenceTracker] & gPlayer3Controller->buttonPressed) != 0) {
+    if (debugInputSequence[sDebugSequenceTracker] & gPlayer1Controller->buttonPressed) {
         sDebugSequenceTracker++;
         sDebugTimer = 0;
     // If wrong input or timer reaches 10, reset sequence progress.
-    } else if (sDebugTimer == 10 || gPlayer3Controller->buttonPressed != 0) {
+    } else if (sDebugTimer == 10 || gPlayer1Controller->buttonPressed != 0) {
         sDebugSequenceTracker = 0;
         sDebugTimer = 0;
         return FALSE;
@@ -797,6 +976,8 @@ s32 UNUSED debug_sequence_tracker(s16 debugInputSequence[]) {
     return FALSE;
 }
 
+// We need the spawn_star file first so the spawn_star functions can be accessed by below behaviors.
+#include "behaviors/spawn_star.inc.c"
 #include "behaviors/moving_coin.inc.c"
 #include "behaviors/seaweed.inc.c"
 #include "behaviors/bobomb.inc.c"
@@ -834,7 +1015,6 @@ s32 UNUSED debug_sequence_tracker(s16 debugInputSequence[]) {
 #include "behaviors/snowman.inc.c"
 #include "behaviors/boulder.inc.c"
 #include "behaviors/cap.inc.c"
-#include "behaviors/spawn_star.inc.c"
 #include "behaviors/red_coin.inc.c"
 #include "behaviors/hidden_star.inc.c"
 #include "behaviors/rolling_log.inc.c"

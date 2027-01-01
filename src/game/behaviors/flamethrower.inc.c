@@ -34,15 +34,28 @@ void bhv_flamethrower_flame_loop(void) {
 }
 
 void bhv_flamethrower_loop(void) {
+    if (!sync_object_is_initialized(o->oSyncID)) {
+        sync_object_init(o, SYNC_DISTANCE_ONLY_EVENTS);
+        sync_object_init_field(o, &o->oAction);
+        sync_object_init_field(o, &o->oTimer);
+        sync_object_init_field(o, &o->oFlameThowerUnk110);
+    }
+    struct MarioState* marioState = nearest_mario_state_to_object(o);
+    struct Object* player = marioState->marioObj;
+    s32 distanceToPlayer = dist_between_objects(o, player);
+
     struct Object *flame;
     f32 flameVel;
     s32 sp34;
     s32 model;
     UNUSED u8 pad[8];
     if (o->oAction == 0) {
-        if (gCurrLevelNum != LEVEL_BBH || gMarioOnMerryGoRound == 1)
-            if (o->oDistanceToMario < 2000.0f)
+        if (gCurrLevelNum != LEVEL_BBH || gMarioOnMerryGoRound == TRUE) {
+            if (marioState->playerIndex == 0 && distanceToPlayer < 2000.0f) {
                 o->oAction++;
+                network_send_object(o);
+            }
+        }
     } else if (o->oAction == 1) {
         model = MODEL_RED_FLAME;
         flameVel = 95.0f;
@@ -59,7 +72,7 @@ void bhv_flamethrower_loop(void) {
             o->oAction++;
         o->oFlameThowerUnk110 = sp34;
         flame = spawn_object_relative(o->oBehParams2ndByte, 0, 0, 0, o, model, bhvFlamethrowerFlame);
-        flame->oForwardVel = flameVel;
+        if (flame != NULL) { flame->oForwardVel = flameVel; }
         cur_obj_play_sound_1(SOUND_AIR_BLOW_FIRE);
     } else if (o->oTimer > 60)
         o->oAction = 0;

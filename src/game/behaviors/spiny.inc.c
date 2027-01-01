@@ -33,12 +33,56 @@ static u8 sSpinyWalkAttackHandlers[] = {
     /* ATTACK_FROM_BELOW:            */ ATTACK_HANDLER_KNOCKBACK,
 };
 
+static u32 spinyAnimCache = 0;
+
+static void spiny_to_anim_cache(void) {
+    if (o->oAnimations == (struct Animation**)spiny_egg_seg5_anims_050157E4) {
+        spinyAnimCache = 0;
+    } else if (o->oAnimations == (struct Animation**)spiny_seg5_anims_05016EAC) {
+        spinyAnimCache = 1;
+    }
+}
+
+static void spiny_from_anim_cache(void) {
+    struct Animation** anim = NULL;
+    switch (spinyAnimCache) {
+        case 0:
+            anim = (struct Animation**)spiny_egg_seg5_anims_050157E4;
+            break;
+        case 1:
+            anim = (struct Animation**)spiny_seg5_anims_05016EAC;
+            break;
+        default:
+            break;
+    }
+
+    if (anim != o->oAnimations) {
+        obj_init_animation_with_sound(o, (const struct Animation* const*)anim, 0);
+    }
+}
+
+static void bhv_spiny_on_received_post(UNUSED u8 localIndex) {
+    spiny_from_anim_cache();
+}
+
+static void bhv_spiny_on_sent_pre(void) {
+    spiny_to_anim_cache();
+}
+
 /**
  * If the spiny was spawned by lakitu and mario is far away, despawn.
  */
 static s32 spiny_check_active(void) {
+    struct Object* player = nearest_player_to_object(o);
+    s32 distanceToPlayer = dist_between_objects(o, player);
+
+    if (o->parentObj == NULL || o->parentObj->behavior != smlua_override_behavior(bhvEnemyLakitu)) {
+        obj_mark_for_deletion(o);
+        return FALSE;
+    }
+
     if (o->parentObj != o) {
-        if (o->oDistanceToMario > 2500.0f) {
+        if (distanceToPlayer > 2500.0f) {
             //! It's possible for the lakitu to despawn while the spiny still
             //  references it. This line allows us to decrement the 0x1B field
             //  in an object that loads into the lakitu's former slot.
@@ -46,7 +90,7 @@ static s32 spiny_check_active(void) {
             //  behave similar to a regular goomba.
             //  It can also be used on a bob-omb respawner to change its model
             //  to a butterfly or fish.
-            o->parentObj->oEnemyLakituNumSpinies -= 1;
+            //o->parentObj->oEnemyLakituNumSpinies -= 1;
             obj_mark_for_deletion(o);
             return FALSE;
         }
@@ -63,6 +107,7 @@ static void spiny_act_walk(void) {
         cur_obj_update_floor_and_walls();
 
         o->oGraphYOffset = -17.0f;
+        o->oFaceAnglePitch = 0;
         cur_obj_init_animation_with_sound(0);
 
         if (o->oMoveFlags & OBJ_MOVE_MASK_ON_GROUND) {
@@ -130,7 +175,7 @@ static void spiny_act_held_by_lakitu(void) {
     o->oParentRelativePosY = 35.0f;
     o->oParentRelativePosZ = -100.0f;
 
-    if (o->parentObj->prevObj == NULL) {
+    if (o->parentObj != NULL && o->parentObj->prevObj == NULL) {
         o->oAction = SPINY_ACT_THROWN_BY_LAKITU;
         o->oMoveAngleYaw = o->parentObj->oFaceAngleYaw;
 
@@ -157,7 +202,7 @@ static void spiny_act_thrown_by_lakitu(void) {
 
         if (o->oMoveFlags & OBJ_MOVE_LANDED) {
             cur_obj_play_sound_2(SOUND_OBJ_SPINY_UNK59);
-            cur_obj_set_model(MODEL_SPINY);
+            cur_obj_set_model(smlua_model_util_load(E_MODEL_SPINY));
             obj_init_animation_with_sound(o, spiny_seg5_anims_05016EAC, 0);
             o->oGraphYOffset = -17.0f;
 
@@ -171,10 +216,16 @@ static void spiny_act_thrown_by_lakitu(void) {
 
         if (obj_check_attacks(&sSpinyHitbox, o->oAction)) {
             if (o->parentObj != o) {
-                o->parentObj->oEnemyLakituNumSpinies -= 1;
+                //o->parentObj->oEnemyLakituNumSpinies -= 1;
             }
         }
     }
+}
+
+void bhv_spiny_override_ownership(u8* shouldOverride, u8* shouldOwn) {
+    if (o->parentObj == NULL || o->parentObj->activeFlags == ACTIVE_FLAG_DEACTIVATED) { return; }
+    *shouldOverride = (o->parentObj->behavior == smlua_override_behavior(bhvEnemyLakitu));
+    *shouldOwn = sync_object_is_owned_locally(o->parentObj->oSyncID);
 }
 
 /**
@@ -182,6 +233,38 @@ static void spiny_act_thrown_by_lakitu(void) {
  */
 void bhv_spiny_update(void) {
     // PARTIAL_UPDATE
+    if (!sync_object_is_initialized(o->oSyncID)) {
+        struct SyncObject* so = sync_object_init(o, 4000.0f);
+        if (so) {
+            so->syncDeathEvent = FALSE;
+            so->on_received_post = bhv_spiny_on_received_post;
+            so->on_sent_pre = bhv_spiny_on_sent_pre;
+            so->override_ownership = bhv_spiny_override_ownership;
+
+            sync_object_init_field(o, &o->oGraphYOffset);
+            sync_object_init_field(o, &o->oFaceAngleYaw);
+            sync_object_init_field(o, &o->oSpinyTimeUntilTurn);
+            sync_object_init_field(o, &o->oSpinyTargetYaw);
+            sync_object_init_field(o, &o->oSpinyTurningAwayFromWall);
+            sync_object_init_field(o, &o->oMoveFlags);
+            sync_object_init_field(o, &o->oInteractType);
+            sync_object_init_field(o, &o->oFaceAnglePitch);
+            sync_object_init_field(o, &spinyAnimCache);
+        }
+
+
+        struct Object* lakitu = cur_obj_nearest_object_with_behavior(bhvEnemyLakitu);
+        if (lakitu != NULL) {
+            o->parentObj = lakitu;
+            if ((lakitu->oSubAction == ENEMY_LAKITU_SUB_ACT_HOLD_SPINY) && (o->oAction == SPINY_ACT_HELD_BY_LAKITU)) {
+                lakitu->prevObj = o;
+                o->oAction = SPINY_ACT_HELD_BY_LAKITU;
+                obj_init_animation_with_sound(o, spiny_egg_seg5_anims_050157E4, 0);
+            }
+        }
+    }
+
+    obj_set_hitbox(o, &sSpinyHitbox);
 
     switch (o->oAction) {
         case SPINY_ACT_WALK:

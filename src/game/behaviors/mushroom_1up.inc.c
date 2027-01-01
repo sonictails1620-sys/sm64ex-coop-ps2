@@ -1,12 +1,15 @@
 // mushroom_1up.c.inc
 
 void bhv_1up_interact(void) {
-    UNUSED s32 sp1C;
-
-    if (obj_check_if_collided_with_object(o, gMarioObject) == 1) {
-        play_sound(SOUND_GENERAL_COLLECT_1UP, gDefaultSoundArgs);
-        gMarioState->numLives++;
+    struct MarioState* marioState = nearest_mario_state_to_object(o);
+    if (marioState->playerIndex == 0 && obj_check_if_collided_with_object(o, marioState->marioObj) == 1) {
+        play_sound(SOUND_GENERAL_COLLECT_1UP, gGlobalSoundSource);
+        marioState->numLives++;
         o->activeFlags = ACTIVE_FLAG_DEACTIVATED;
+#ifdef VERSION_SH
+        queue_rumble_data(5, 80);
+#endif
+        network_send_collect_item(o);
     }
 }
 
@@ -20,11 +23,13 @@ void bhv_1up_common_init(void) {
 void bhv_1up_init(void) {
     bhv_1up_common_init();
     if (o->oBehParams2ndByte == 1) {
-        if ((save_file_get_flags() & 0x50) == 0)
+        if (!(save_file_get_flags() & (SAVE_FLAG_HAVE_KEY_1 | SAVE_FLAG_UNLOCKED_BASEMENT_DOOR))) {
             o->activeFlags = ACTIVE_FLAG_DEACTIVATED;
+        }
     } else if (o->oBehParams2ndByte == 2) {
-        if ((save_file_get_flags() & 0xa0) == 0)
+        if (!(save_file_get_flags() & (SAVE_FLAG_HAVE_KEY_2 | SAVE_FLAG_UNLOCKED_UPSTAIRS_DOOR))) {
             o->activeFlags = ACTIVE_FLAG_DEACTIVATED;
+        }
     }
 }
 
@@ -40,12 +45,13 @@ void one_up_loop_in_air(void) {
 }
 
 void pole_1up_move_towards_mario(void) {
-    f32 sp34 = gMarioObject->header.gfx.pos[0] - o->oPosX;
-    f32 sp30 = gMarioObject->header.gfx.pos[1] + 120.0f - o->oPosY;
-    f32 sp2C = gMarioObject->header.gfx.pos[2] - o->oPosZ;
+    struct Object* player = nearest_player_to_object(o);
+    f32 sp34 = player->header.gfx.pos[0] - o->oPosX;
+    f32 sp30 = player->header.gfx.pos[1] + 120.0f - o->oPosY;
+    f32 sp2C = player->header.gfx.pos[2] - o->oPosZ;
     s16 sp2A = atan2s(sqrtf(sqr(sp34) + sqr(sp2C)), sp30);
 
-    obj_turn_toward_object(o, gMarioObject, 16, 0x1000);
+    obj_turn_toward_object(o, player, 16, 0x1000);
     o->oMoveAnglePitch = approach_s16_symmetric(o->oMoveAnglePitch, sp2A, 0x1000);
     o->oVelY = sins(o->oMoveAnglePitch) * 30.0f;
     o->oForwardVel = coss(o->oMoveAnglePitch) * 30.0f;
@@ -53,8 +59,11 @@ void pole_1up_move_towards_mario(void) {
 }
 
 void one_up_move_away_from_mario(s16 sp1A) {
+    struct Object* player = nearest_player_to_object(o);
+    s32 angleToPlayer = obj_angle_to_object(o, player);
+
     o->oForwardVel = 8.0f;
-    o->oMoveAngleYaw = o->oAngleToMario + 0x8000;
+    o->oMoveAngleYaw = angleToPlayer + 0x8000;
     bhv_1up_interact();
     if (sp1A & 0x02)
         o->oAction = 2;
@@ -72,7 +81,7 @@ void bhv_1up_walking_loop(void) {
                 spawn_object(o, MODEL_NONE, bhvSparkleSpawn);
 
             if (o->oTimer == 0)
-                play_sound(SOUND_GENERAL2_1UP_APPEAR, gDefaultSoundArgs);
+                play_sound(SOUND_GENERAL2_1UP_APPEAR, gGlobalSoundSource);
 
             one_up_loop_in_air();
 
@@ -109,7 +118,7 @@ void bhv_1up_running_away_loop(void) {
                 spawn_object(o, MODEL_NONE, bhvSparkleSpawn);
 
             if (o->oTimer == 0)
-                play_sound(SOUND_GENERAL2_1UP_APPEAR, gDefaultSoundArgs);
+                play_sound(SOUND_GENERAL2_1UP_APPEAR, gGlobalSoundSource);
 
             one_up_loop_in_air();
 
@@ -207,7 +216,25 @@ void bhv_1up_jump_on_approach_loop(void) {
 }
 
 void bhv_1up_hidden_loop(void) {
+    if (!sync_object_is_initialized(o->oSyncID)) {
+        sync_object_init(o, SYNC_DISTANCE_ONLY_EVENTS);
+        sync_object_init_field(o, &o->oPosX);
+        sync_object_init_field(o, &o->oPosY);
+        sync_object_init_field(o, &o->oPosZ);
+        sync_object_init_field(o, &o->oVelX);
+        sync_object_init_field(o, &o->oVelY);
+        sync_object_init_field(o, &o->oVelZ);
+        sync_object_init_field(o, &o->oAction);
+        sync_object_init_field(o, &o->oForwardVel);
+        sync_object_init_field(o, &o->o1UpHiddenUnkF4);
+        sync_object_init_field(o, &o->oIntangibleTimer);
+        sync_object_init_field_with_size(o, &o->activeFlags, 16);
+        sync_object_init_field_with_size(o, &o->header.gfx.node.flags, 16);
+    }
+
     s16 sp26;
+    s32 cacheAction = o->oAction;
+    s32 cacheActiveFlags = o->activeFlags;
     switch (o->oAction) {
         case 0:
             o->header.gfx.node.flags |= GRAPH_RENDER_INVISIBLE;
@@ -215,7 +242,7 @@ void bhv_1up_hidden_loop(void) {
                 o->oVelY = 40.0f;
                 o->oAction = 3;
                 o->header.gfx.node.flags &= ~GRAPH_RENDER_INVISIBLE;
-                play_sound(SOUND_GENERAL2_1UP_APPEAR, gDefaultSoundArgs);
+                play_sound(SOUND_GENERAL2_1UP_APPEAR, gGlobalSoundSource);
             }
             break;
 
@@ -245,21 +272,47 @@ void bhv_1up_hidden_loop(void) {
             }
             break;
     }
-}
 
-void bhv_1up_hidden_trigger_loop(void) {
-    struct Object *sp1C;
-    if (obj_check_if_collided_with_object(o, gMarioObject) == 1) {
-        sp1C = cur_obj_nearest_object_with_behavior(bhvHidden1up);
-        if (sp1C != NULL)
-            sp1C->o1UpHiddenUnkF4++;
-
-        o->activeFlags = ACTIVE_FLAG_DEACTIVATED;
+    if (cacheAction != o->oAction || cacheActiveFlags != o->activeFlags) {
+        network_send_object(o);
     }
 }
 
+void bhv_1up_hidden_trigger_loop(void) {
+    if (!sync_object_is_initialized(o->oSyncID)) {
+        sync_object_init(o, SYNC_DISTANCE_ONLY_EVENTS);
+        sync_object_init_field_with_size(o, &o->activeFlags, 16);
+    }
+
+    struct Object* player = nearest_player_to_object(o);
+    if (player == gMarioStates[0].marioObj && obj_check_if_collided_with_object(o, player) == 1) {
+        struct Object *hiddenObj = cur_obj_nearest_object_with_behavior(bhvHidden1up);
+        if (hiddenObj != NULL) {
+            hiddenObj->o1UpHiddenUnkF4++;
+            network_send_object(hiddenObj);
+        }
+        o->activeFlags = ACTIVE_FLAG_DEACTIVATED;
+       network_send_object(o);
+     }
+}
+
 void bhv_1up_hidden_in_pole_loop(void) {
+    if (!sync_object_is_initialized(o->oSyncID)) {
+        sync_object_init(o, SYNC_DISTANCE_ONLY_EVENTS);
+        sync_object_init_field(o, &o->oVelX);
+        sync_object_init_field(o, &o->oVelY);
+        sync_object_init_field(o, &o->oVelZ);
+        sync_object_init_field(o, &o->oAction);
+        sync_object_init_field(o, &o->oForwardVel);
+        sync_object_init_field(o, &o->o1UpHiddenUnkF4);
+        sync_object_init_field(o, &o->oIntangibleTimer);
+        sync_object_init_field_with_size(o, &o->activeFlags, 16);
+        sync_object_init_field_with_size(o, &o->header.gfx.node.flags, 16);
+    }
+
     UNUSED s16 sp26;
+    s32 cacheAction = o->oAction;
+    s32 cacheActiveFlags = o->activeFlags;
     switch (o->oAction) {
         case 0:
             o->header.gfx.node.flags |= GRAPH_RENDER_INVISIBLE;
@@ -267,7 +320,7 @@ void bhv_1up_hidden_in_pole_loop(void) {
                 o->oVelY = 40.0f;
                 o->oAction = 3;
                 o->header.gfx.node.flags &= ~GRAPH_RENDER_INVISIBLE;
-                play_sound(SOUND_GENERAL2_1UP_APPEAR, gDefaultSoundArgs);
+                play_sound(SOUND_GENERAL2_1UP_APPEAR, gGlobalSoundSource);
             }
             break;
 
@@ -290,31 +343,63 @@ void bhv_1up_hidden_in_pole_loop(void) {
             }
             break;
     }
+
+    if (cacheAction != o->oAction || cacheActiveFlags != o->activeFlags) {
+        network_send_object(o);
+    }
 }
 
 void bhv_1up_hidden_in_pole_trigger_loop(void) {
-    struct Object *sp1C;
+    if (!sync_object_is_initialized(o->oSyncID)) {
+        sync_object_init(o, SYNC_DISTANCE_ONLY_EVENTS);
+        sync_object_init_field_with_size(o, &o->activeFlags, 16);
+    }
 
-    if (obj_check_if_collided_with_object(o, gMarioObject) == 1) {
-        sp1C = cur_obj_nearest_object_with_behavior(bhvHidden1upInPole);
-        if (sp1C != NULL) {
-            sp1C->o1UpHiddenUnkF4++;
-            ;
+    struct Object* player = nearest_player_to_object(o);
+    if (player == gMarioStates[0].marioObj && obj_check_if_collided_with_object(o, player) == 1) {
+        struct Object *hiddenObj = cur_obj_nearest_object_with_behavior(bhvHidden1upInPole);
+        if (hiddenObj != NULL) {
+            hiddenObj->o1UpHiddenUnkF4++;
+            network_send_object(hiddenObj);
         }
-
         o->activeFlags = ACTIVE_FLAG_DEACTIVATED;
+        network_send_object(o);
     }
 }
 
 void bhv_1up_hidden_in_pole_spawner_loop(void) {
-    s8 sp2F;
+    if (!sync_object_is_initialized(o->oSyncID)) {
+        sync_object_init(o, SYNC_DISTANCE_ONLY_EVENTS);
+        sync_object_init_field_with_size(o, &o->activeFlags, 16);
+    }
 
-    if (is_point_within_radius_of_mario(o->oPosX, o->oPosY, o->oPosZ, 700)) {
-        spawn_object_relative(2, 0, 50, 0, o, MODEL_1UP, bhvHidden1upInPole);
-        for (sp2F = 0; sp2F < 2; sp2F++) {
-            spawn_object_relative(0, 0, sp2F * -200, 0, o, MODEL_NONE, bhvHidden1upInPoleTrigger);
+    if (gNetworkAreaSyncing || !gNetworkAreaLoaded) {
+        return;
+    }
+
+    struct Object* player = nearest_player_to_object(o);
+    s32 distanceToPlayer = dist_between_objects(o, player);
+    if (player == gMarioStates[0].marioObj && distanceToPlayer < 700) {
+        struct Object* spawn_objects[3];
+        u32 models[3];
+
+        spawn_objects[0] = spawn_object_relative(2, 0, 50, 0, o, MODEL_1UP, bhvHidden1upInPole);
+        models[0] = MODEL_1UP;
+
+        for (s8 sp2F = 0; sp2F < 2; sp2F++) {
+            spawn_objects[1 + sp2F] = spawn_object_relative(0, 0, sp2F * -200, 0, o, MODEL_NONE, bhvHidden1upInPoleTrigger);
+            models[1 + sp2F] = MODEL_NONE;
+        }
+
+        for (s32 i = 0; i < 3; i++) {
+            if (spawn_objects[i] == NULL) { continue; }
+            spawn_objects[i]->parentObj = spawn_objects[i];
+            sync_object_set_id(spawn_objects[i]);
         }
 
         o->activeFlags = ACTIVE_FLAG_DEACTIVATED;
+        network_send_object(o);
+
+        network_send_spawn_objects(spawn_objects, models, 3);
     }
 }

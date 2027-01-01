@@ -8,7 +8,7 @@
 #include "object_list_processor.h"
 #include "sm64.h"
 #include "spawn_sound.h"
-#include "thread6.h"
+#include "rumble_init.h"
 
 /*
  * execute an object's current sound state with a provided array
@@ -50,6 +50,7 @@ void exec_anim_sound_state(struct SoundState *soundStates) {
  */
 void create_sound_spawner(s32 soundMagic) {
     struct Object *obj = spawn_object(gCurrentObject, 0, bhvSoundSpawner);
+    if (obj == NULL) { return; }
 
     obj->oSoundEffectUnkF4 = soundMagic;
 }
@@ -68,17 +69,16 @@ void cur_obj_play_sound_1(s32 soundMagic) {
 void cur_obj_play_sound_2(s32 soundMagic) {
     if (gCurrentObject->header.gfx.node.flags & GRAPH_RENDER_ACTIVE) {
         play_sound(soundMagic, gCurrentObject->header.gfx.cameraToObject);
-#ifdef VERSION_SH
+
         if (soundMagic == SOUND_OBJ_BOWSER_WALK) {
             queue_rumble_data(3, 60);
         }
         if (soundMagic == SOUND_OBJ_POUNDING_LOUD) {
-            queue_rumble_data(3, 60);
+            queue_rumble_data_object(gCurrentObject, 3, 60);
         }
         if (soundMagic == SOUND_OBJ_WHOMP_LOWPRIO) {
-            queue_rumble_data(5, 80);
+            queue_rumble_data_object(gCurrentObject, 5, 80);
         }
-#endif
     }
 }
 
@@ -93,7 +93,7 @@ void cur_obj_play_sound_2(s32 soundMagic) {
  * Technically, these functions are only educated guesses. Trust these
  * interpretations at your own discretion.
  */
-int calc_dist_to_volume_range_1(f32 distance) // range from 60-124
+s32 calc_dist_to_volume_range_1(f32 distance) // range from 60-124
 {
     s32 volume;
 
@@ -108,7 +108,7 @@ int calc_dist_to_volume_range_1(f32 distance) // range from 60-124
     return volume;
 }
 
-int calc_dist_to_volume_range_2(f32 distance) // range from 79.2-143.2
+s32 calc_dist_to_volume_range_2(f32 distance) // range from 79.2-143.2
 {
     s32 volume;
 

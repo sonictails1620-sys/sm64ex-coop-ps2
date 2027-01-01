@@ -16,10 +16,13 @@
 #include "object_collision.h"
 #include "object_helpers.h"
 #include "object_list_processor.h"
+#include "obj_behaviors.h"
 #include "platform_displacement.h"
 #include "profiler.h"
 #include "spawn_object.h"
-
+#include "engine/math_util.h"
+#include "pc/network/network.h"
+#include "pc/lua/smlua.h"
 
 /**
  * Flags controlling what debug info is displayed.
@@ -95,7 +98,7 @@ struct Object *gMarioObject;
  * second player. This is speculation, based on its position and its usage in
  * shadow.c.
  */
-struct Object *gLuigiObject;
+struct Object *gMarioObjects[MAX_PLAYERS];
 
 /**
  * The object whose behavior script is currently being updated.
@@ -143,13 +146,14 @@ s32 gNumStaticSurfaces;
  */
 struct MemoryPool *gObjectMemoryPool;
 
-
+struct Object* gCheckingSurfaceCollisionsForObject = NULL;
 s16 gCheckingSurfaceCollisionsForCamera;
 s16 gFindFloorIncludeSurfaceIntangible;
 s16 *gEnvironmentRegions;
 s32 gEnvironmentLevels[20];
 s8 gDoorAdjacentRooms[60][2];
 s16 gMarioCurrentRoom;
+s16 gDoorCurrentRoom;
 s16 D_8035FEE2;
 s16 D_8035FEE4;
 s16 gTHIWaterDrained;
@@ -221,20 +225,14 @@ struct ParticleProperties sParticleTypes[] = {
  * Copy position, velocity, and angle variables from MarioState to the Mario
  * object.
  */
-void copy_mario_state_to_object(void) {
-    s32 i = 0;
-    // L is real
-    if (gCurrentObject != gMarioObject) {
-        i += 1;
-    }
+void copy_mario_state_to_object(struct MarioState* m) {
+    gCurrentObject->oVelX = m->vel[0];
+    gCurrentObject->oVelY = m->vel[1];
+    gCurrentObject->oVelZ = m->vel[2];
 
-    gCurrentObject->oVelX = gMarioStates[i].vel[0];
-    gCurrentObject->oVelY = gMarioStates[i].vel[1];
-    gCurrentObject->oVelZ = gMarioStates[i].vel[2];
-
-    gCurrentObject->oPosX = gMarioStates[i].pos[0];
-    gCurrentObject->oPosY = gMarioStates[i].pos[1];
-    gCurrentObject->oPosZ = gMarioStates[i].pos[2];
+    gCurrentObject->oPosX = m->pos[0];
+    gCurrentObject->oPosY = m->pos[1];
+    gCurrentObject->oPosZ = m->pos[2];
 
     gCurrentObject->oMoveAnglePitch = gCurrentObject->header.gfx.angle[0];
     gCurrentObject->oMoveAngleYaw = gCurrentObject->header.gfx.angle[1];
@@ -244,9 +242,9 @@ void copy_mario_state_to_object(void) {
     gCurrentObject->oFaceAngleYaw = gCurrentObject->header.gfx.angle[1];
     gCurrentObject->oFaceAngleRoll = gCurrentObject->header.gfx.angle[2];
 
-    gCurrentObject->oAngleVelPitch = gMarioStates[i].angleVel[0];
-    gCurrentObject->oAngleVelYaw = gMarioStates[i].angleVel[1];
-    gCurrentObject->oAngleVelRoll = gMarioStates[i].angleVel[2];
+    gCurrentObject->oAngleVelPitch = m->angleVel[0];
+    gCurrentObject->oAngleVelYaw = m->angleVel[1];
+    gCurrentObject->oAngleVelRoll = m->angleVel[2];
 }
 
 /**
@@ -257,6 +255,7 @@ void spawn_particle(u32 activeParticleFlag, s16 model, const BehaviorScript *beh
         struct Object *particle;
         gCurrentObject->oActiveParticleFlags |= activeParticleFlag;
         particle = spawn_object_at_origin(gCurrentObject, 0, model, behavior);
+        if (particle == NULL) { return; }
         obj_copy_pos_and_angle(particle, gCurrentObject);
     }
 }
@@ -265,15 +264,60 @@ void spawn_particle(u32 activeParticleFlag, s16 model, const BehaviorScript *beh
  * Mario's primary behavior update function.
  */
 void bhv_mario_update(void) {
+    // force indices to be well behaved
+    // this may cause unintended side effects
+    for (s32 i = 0; i < MAX_PLAYERS; i++) {
+        if (gMarioStates[i].marioObj == NULL) { continue; }
+        gMarioStates[i].marioObj->oBehParams = i + 1;
+        gMarioStates[i].marioObj->globalPlayerIndex = gNetworkPlayers[i].globalIndex;
+    }
+
+    // set mario state to the current player
+    s32 stateIndex = (gCurrentObject->oBehParams - 1);
+    gMarioState = &gMarioStates[stateIndex];
+
+    // sanity check torsoPos, it isn't updated off-screen otherwise
+    extern u32 gGlobalTimer;
+    if (gMarioState->marioBodyState->updateTorsoTime != (gGlobalTimer - 1)) {
+        vec3f_copy(gMarioState->marioBodyState->torsoPos, gMarioState->pos);
+    }
+
+    if ((stateIndex == 0) || (!is_player_active(gMarioState))) {
+        gMarioState->particleFlags = 0;
+    }
+    
+    smlua_call_event_hooks_mario_param(HOOK_BEFORE_MARIO_UPDATE, gMarioState);
+
     u32 particleFlags = 0;
     s32 i;
 
     particleFlags = execute_mario_action(gCurrentObject);
+    smlua_call_event_hooks_mario_param(HOOK_MARIO_UPDATE, gMarioState);
+    particleFlags |= gMarioState->particleFlags;
     gCurrentObject->oMarioParticleFlags = particleFlags;
+
+    // This code is meant to preserve old Lua mods' ability to set overridePaletteIndex and paletteIndex and still work
+    // as they expected. USE_REAL_PALETTE_VAR is meant to help support cases where mods will do:
+    //     np.overridePaletteIndex = np.paletteIndex
+    // to undo the palette override and have it still go back to the new REAL palette stored in `palette`.
+    {
+        struct NetworkPlayer *np = &gNetworkPlayers[gMarioState->playerIndex];
+
+        if (np->overridePaletteIndex != np->overridePaletteIndexLp) {
+            np->overridePaletteIndexLp = np->overridePaletteIndex;
+
+            if (np->overridePaletteIndex == USE_REAL_PALETTE_VAR) {
+                np->overridePalette = np->palette;
+            }
+            else {
+                np->overridePalette = gPalettePresets[np->overridePaletteIndex];
+            }
+        }
+    }
 
     // Mario code updates MarioState's versions of position etc, so we need
     // to sync it with the Mario object
-    copy_mario_state_to_object();
+    copy_mario_state_to_object(gMarioState);
 
     i = 0;
     while (sParticleTypes[i].particleFlag != 0) {
@@ -284,6 +328,11 @@ void bhv_mario_update(void) {
 
         i++;
     }
+
+    update_character_anim_offset(gMarioState);
+
+    // reset mario state to the local player
+    gMarioState = &gMarioStates[0];
 }
 
 /**
@@ -408,17 +457,31 @@ s32 unload_deactivated_objects_in_list(struct ObjectNode *objList) {
 void set_object_respawn_info_bits(struct Object *obj, u8 bits) {
     u32 *info32;
     u16 *info16;
+    u8 oldRespawnInfoBits = 0;
+    u8 newRespawnInfoBits = 0;
 
     switch (obj->respawnInfoType) {
         case RESPAWN_INFO_TYPE_32:
             info32 = (u32 *) obj->respawnInfo;
+            oldRespawnInfoBits = (u8)(*info32 >> 8);
             *info32 |= bits << 8;
+            newRespawnInfoBits = (u8)(*info32 >> 8);
             break;
 
         case RESPAWN_INFO_TYPE_16:
             info16 = (u16 *) obj->respawnInfo;
+            oldRespawnInfoBits = (u8)(*info16 >> 8);
             *info16 |= bits << 8;
+            newRespawnInfoBits = (u8)(*info16 >> 8);
             break;
+    }
+
+    if (newRespawnInfoBits != oldRespawnInfoBits) {
+        if (obj->respawnInfoType == RESPAWN_INFO_TYPE_16) {
+            u16 index = ((s16*)obj->respawnInfo) - gCurrentArea->macroObjects;
+            gCurrentArea->macroObjectsAltered[index] = 1;
+        }
+        network_send_level_respawn_info(obj, newRespawnInfoBits);
     }
 }
 
@@ -440,7 +503,7 @@ void unload_objects_from_area(UNUSED s32 unused, s32 areaIndex) {
             obj = (struct Object *) node;
             node = node->next;
 
-            if (obj->header.gfx.unk19 == areaIndex) {
+            if (obj->header.gfx.activeAreaIndex == areaIndex) {
                 unload_object(obj);
             }
         }
@@ -455,7 +518,7 @@ void spawn_objects_from_info(UNUSED s32 unused, struct SpawnInfo *spawnInfo) {
     gTimeStopState = 0;
 
     gWDWWaterLevelChanging = FALSE;
-    gMarioOnMerryGoRound = 0;
+    gMarioOnMerryGoRound = FALSE;
 
     //! (Spawning Displacement) On the Japanese version, Mario's platform object
     //  isn't cleared when transitioning between areas. This can cause Mario to
@@ -480,39 +543,46 @@ void spawn_objects_from_info(UNUSED s32 unused, struct SpawnInfo *spawnInfo) {
         if ((spawnInfo->behaviorArg & (RESPAWN_INFO_DONT_RESPAWN << 8))
             != (RESPAWN_INFO_DONT_RESPAWN << 8)) {
             object = create_object(script);
+            if (object != NULL) {
+                // Behavior parameters are often treated as four separate bytes, but
+                // are stored as an s32.
+                object->oBehParams = spawnInfo->behaviorArg;
+                // The second byte of the behavior parameters is copied over to a special field
+                // as it is the most frequently used by objects.
+                object->oBehParams2ndByte = ((spawnInfo->behaviorArg) >> 16) & 0xFF;
 
-            // Behavior parameters are often treated as four separate bytes, but
-            // are stored as an s32.
-            object->oBehParams = spawnInfo->behaviorArg;
-            // The second byte of the behavior parameters is copied over to a special field
-            // as it is the most frequently used by objects.
-            object->oBehParams2ndByte = ((spawnInfo->behaviorArg) >> 16) & 0xFF;
+                object->behavior = smlua_override_behavior(script);
+                object->unused1 = 0;
 
-            object->behavior = script;
-            object->unused1 = 0;
+                // Record death/collection in the SpawnInfo
+                object->respawnInfoType = RESPAWN_INFO_TYPE_32;
+                object->respawnInfo = &spawnInfo->behaviorArg;
 
-            // Record death/collection in the SpawnInfo
-            object->respawnInfoType = RESPAWN_INFO_TYPE_32;
-            object->respawnInfo = &spawnInfo->behaviorArg;
+                // found a player
+                if (spawnInfo->behaviorArg & ((u32)1 << 31) && object->behavior == smlua_override_behavior(bhvMario)) {
+                    u16 playerIndex = (spawnInfo->behaviorArg & ~(1 << 31));
+                    object->oBehParams = playerIndex + 1;
+                    gMarioObjects[playerIndex] = object;
+                    if (playerIndex == 0) {
+                        gMarioObject = object;
+                    }
+                    geo_make_first_child(&object->header.gfx.node);
+                }
 
-            if (spawnInfo->behaviorArg & 0x01) {
-                gMarioObject = object;
-                geo_make_first_child(&object->header.gfx.node);
+                geo_obj_init_spawninfo(&object->header.gfx, spawnInfo);
+
+                object->oPosX = spawnInfo->startPos[0];
+                object->oPosY = spawnInfo->startPos[1];
+                object->oPosZ = spawnInfo->startPos[2];
+
+                object->oFaceAnglePitch = spawnInfo->startAngle[0];
+                object->oFaceAngleYaw = spawnInfo->startAngle[1];
+                object->oFaceAngleRoll = spawnInfo->startAngle[2];
+
+                object->oMoveAnglePitch = spawnInfo->startAngle[0];
+                object->oMoveAngleYaw = spawnInfo->startAngle[1];
+                object->oMoveAngleRoll = spawnInfo->startAngle[2];
             }
-
-            geo_obj_init_spawninfo(&object->header.gfx, spawnInfo);
-
-            object->oPosX = spawnInfo->startPos[0];
-            object->oPosY = spawnInfo->startPos[1];
-            object->oPosZ = spawnInfo->startPos[2];
-
-            object->oFaceAnglePitch = spawnInfo->startAngle[0];
-            object->oFaceAngleYaw = spawnInfo->startAngle[1];
-            object->oFaceAngleRoll = spawnInfo->startAngle[2];
-
-            object->oMoveAnglePitch = spawnInfo->startAngle[0];
-            object->oMoveAngleYaw = spawnInfo->startAngle[1];
-            object->oMoveAngleRoll = spawnInfo->startAngle[2];
         }
 
         spawnInfo = spawnInfo->next;
@@ -527,11 +597,18 @@ void stub_obj_list_processor_1(void) {
  */
 void clear_objects(void) {
     s32 i;
-
+    sync_objects_clear();
     gTHIWaterDrained = 0;
     gTimeStopState = 0;
     gMarioObject = NULL;
+    for (s32 i = 0; i < MAX_PLAYERS; i++) {
+        gMarioObjects[i] = NULL;
+    }
     gMarioCurrentRoom = 0;
+
+    for (s32 i = 0; i < MAX_PLAYERS; i++) {
+        gMarioStates[i].currentRoom = 0;
+    }
 
     for (i = 0; i < 60; i++) {
         gDoorAdjacentRooms[i][0] = 0;

@@ -1,7 +1,5 @@
 #include <PR/ultratypes.h>
-#ifndef TARGET_N64
 #include <string.h>
-#endif
 
 #include "sm64.h"
 
@@ -14,6 +12,7 @@
 #include "memory.h"
 #include "segment_symbols.h"
 #include "segments.h"
+#include "pc/debuglog.h"
 
 // round up to the next multiple
 #define ALIGN4(val) (((val) + 0x3) & ~0x3)
@@ -24,7 +23,7 @@ struct MainPoolState {
     u32 freeSpace;
     struct MainPoolBlock *listHeadL;
     struct MainPoolBlock *listHeadR;
-    void *prev;
+    struct MainPoolState *prev;
 };
 
 struct MainPoolBlock {
@@ -32,15 +31,15 @@ struct MainPoolBlock {
     struct MainPoolBlock *next;
 };
 
-struct MemoryPool {
-    u32 totalSpace;
-    struct MemoryBlock *firstBlock;
-    struct MemoryBlock *freeList;
-};
-
 struct MemoryBlock {
     struct MemoryBlock *next;
     u32 size;
+};
+
+struct MemoryPool {
+    u32 totalSpace;
+    struct MemoryBlock *firstBlock;
+    struct MemoryBlock freeList;
 };
 
 extern uintptr_t sSegmentTable[32];
@@ -76,27 +75,6 @@ void *get_segment_base_addr(s32 segment) {
     return (void *) (sSegmentTable[segment] | 0x80000000);
 }
 
-#ifndef NO_SEGMENTED_MEMORY
-void *segmented_to_virtual(const void *addr) {
-    size_t segment = (uintptr_t) addr >> 24;
-    size_t offset = (uintptr_t) addr & 0x00FFFFFF;
-
-    return (void *) ((sSegmentTable[segment] + offset) | 0x80000000);
-}
-
-void *virtual_to_segmented(u32 segment, const void *addr) {
-    size_t offset = ((uintptr_t) addr & 0x1FFFFFFF) - sSegmentTable[segment];
-
-    return (void *) ((segment << 24) + offset);
-}
-
-void move_segment_table_to_dmem(void) {
-    s32 i;
-
-    for (i = 0; i < 16; i++)
-        gSPSegment(gDisplayListHead++, i, sSegmentTable[i]);
-}
-#else
 void *segmented_to_virtual(const void *addr) {
     return (void *) addr;
 }
@@ -107,7 +85,7 @@ void *virtual_to_segmented(UNUSED u32 segment, const void *addr) {
 
 void move_segment_table_to_dmem(void) {
 }
-#endif
+
 
 /**
  * Initialize the main memory pool. This pool is conceptually a pair of stacks
@@ -155,12 +133,16 @@ void *main_pool_alloc(u32 size, u32 side) {
             addr = (u8 *) sPoolListHeadR + 16;
         }
     }
+    if (addr == NULL) {
+        LOG_ERROR("Main pool alloc failed!");
+    }
     return addr;
 }
 
 /**
  * Free a block of memory that was allocated from the pool. The block must be
- * the most recently allocated block from its end of the pool.
+ * the most recently allocated block from its end of the pool, otherwise all
+ * newer blocks are freed as well.
  * Return the amount of free space left in the pool.
  */
 u32 main_pool_free(void *addr) {
@@ -199,6 +181,9 @@ void *main_pool_realloc(void *addr, u32 size) {
         main_pool_free(addr);
         newAddr = main_pool_alloc(size, MEMORY_POOL_LEFT);
     }
+    if (addr == NULL) {
+        LOG_ERROR("Main pool realloc failed!");
+    }
     return newAddr;
 }
 
@@ -215,7 +200,7 @@ u32 main_pool_available(void) {
  * in the pool.
  */
 u32 main_pool_push_state(void) {
-    void *prevState = gMainPoolState;
+    struct MainPoolState *prevState = gMainPoolState;
     u32 freeSpace = sPoolFreeSpace;
     struct MainPoolBlock *lhead = sPoolListHeadL;
     struct MainPoolBlock *rhead = sPoolListHeadR;
@@ -245,23 +230,7 @@ u32 main_pool_pop_state(void) {
  * function blocks until completion.
  */
 static void dma_read(u8 *dest, u8 *srcStart, u8 *srcEnd) {
-#ifdef TARGET_N64
-    u32 size = ALIGN16(srcEnd - srcStart);
-    osInvalDCache(dest, size);
-    while (size != 0) {
-        u32 copySize = (size >= 0x1000) ? 0x1000 : size;
-
-        osPiStartDma(&gDmaIoMesg, OS_MESG_PRI_NORMAL, OS_READ, (uintptr_t) srcStart, dest, copySize,
-                     &gDmaMesgQueue);
-        osRecvMesg(&gDmaMesgQueue, &D_80339BEC, OS_MESG_BLOCK);
-
-        dest += copySize;
-        srcStart += copySize;
-        size -= copySize;
-    }
-#else
     memcpy(dest, srcStart, srcEnd - srcStart);
-#endif
 }
 
 /**
@@ -278,102 +247,6 @@ static void *dynamic_dma_read(u8 *srcStart, u8 *srcEnd, u32 side) {
     }
     return dest;
 }
-
-#ifndef NO_SEGMENTED_MEMORY
-/**
- * Load data from ROM into a newly allocated block, and set the segment base
- * address to this block.
- */
-void *load_segment(s32 segment, u8 *srcStart, u8 *srcEnd, u32 side) {
-    void *addr = dynamic_dma_read(srcStart, srcEnd, side);
-
-    if (addr != NULL) {
-        set_segment_base_addr(segment, addr);
-    }
-    return addr;
-}
-
-/*
- * Allocate a block of memory starting at destAddr and ending at the end of
- * the memory pool. Then copy srcStart through srcEnd from ROM to this block.
- * If this block is not large enough to hold the ROM data, or that portion
- * of the pool is already allocated, return NULL.
- */
-void *load_to_fixed_pool_addr(u8 *destAddr, u8 *srcStart, u8 *srcEnd) {
-    void *dest = NULL;
-    u32 srcSize = ALIGN16(srcEnd - srcStart);
-    u32 destSize = ALIGN16((u8 *) sPoolListHeadR - destAddr);
-
-    if (srcSize <= destSize) {
-        dest = main_pool_alloc(destSize, MEMORY_POOL_RIGHT);
-        if (dest != NULL) {
-            bzero(dest, destSize);
-            osWritebackDCacheAll();
-            dma_read(dest, srcStart, srcEnd);
-            osInvalICache(dest, destSize);
-            osInvalDCache(dest, destSize);
-        }
-    } else {
-    }
-    return dest;
-}
-
-/**
- * Decompress the block of ROM data from srcStart to srcEnd and return a
- * pointer to an allocated buffer holding the decompressed data. Set the
- * base address of segment to this address.
- */
-void *load_segment_decompress(s32 segment, u8 *srcStart, u8 *srcEnd) {
-    void *dest = NULL;
-
-    u32 compSize = ALIGN16(srcEnd - srcStart);
-    u8 *compressed = main_pool_alloc(compSize, MEMORY_POOL_RIGHT);
-
-    // Decompressed size from mio0 header
-    u32 *size = (u32 *) (compressed + 4);
-
-    if (compressed != NULL) {
-        dma_read(compressed, srcStart, srcEnd);
-        dest = main_pool_alloc(*size, MEMORY_POOL_LEFT);
-        if (dest != NULL) {
-            decompress(compressed, dest);
-            set_segment_base_addr(segment, dest);
-            main_pool_free(compressed);
-        } else {
-        }
-    } else {
-    }
-    return dest;
-}
-
-void *load_segment_decompress_heap(u32 segment, u8 *srcStart, u8 *srcEnd) {
-    UNUSED void *dest = NULL;
-    u32 compSize = ALIGN16(srcEnd - srcStart);
-    u8 *compressed = main_pool_alloc(compSize, MEMORY_POOL_RIGHT);
-    UNUSED u32 *pUncSize = (u32 *) (compressed + 4);
-
-    if (compressed != NULL) {
-        dma_read(compressed, srcStart, srcEnd);
-        decompress(compressed, gDecompressionHeap);
-        set_segment_base_addr(segment, gDecompressionHeap);
-        main_pool_free(compressed);
-    } else {
-    }
-    return gDecompressionHeap;
-}
-
-void load_engine_code_segment(void) {
-    void *startAddr = (void *) SEG_ENGINE;
-    u32 totalSize = SEG_FRAMEBUFFERS - SEG_ENGINE;
-    UNUSED u32 alignedSize = ALIGN16(_engineSegmentRomEnd - _engineSegmentRomStart);
-
-    bzero(startAddr, totalSize);
-    osWritebackDCacheAll();
-    dma_read(startAddr, _engineSegmentRomStart, _engineSegmentRomEnd);
-    osInvalICache(startAddr, totalSize);
-    osInvalDCache(startAddr, totalSize);
-}
-#endif
 
 /**
  * Allocate an allocation-only pool from the main pool. This pool doesn't
@@ -393,6 +266,9 @@ struct AllocOnlyPool *alloc_only_pool_init(u32 size, u32 side) {
         subPool->startPtr = (u8 *) addr + sizeof(struct AllocOnlyPool);
         subPool->freePtr = (u8 *) addr + sizeof(struct AllocOnlyPool);
     }
+    if (addr == NULL) {
+        LOG_ERROR("Alloc only pool init failed!");
+    }
     return subPool;
 }
 
@@ -408,6 +284,9 @@ void *alloc_only_pool_alloc(struct AllocOnlyPool *pool, s32 size) {
         addr = pool->freePtr;
         pool->freePtr += size;
         pool->usedSpace += size;
+    }
+    if (addr == NULL) {
+        LOG_ERROR("Alloc only pool alloc failed!");
     }
     return addr;
 }
@@ -426,6 +305,9 @@ struct AllocOnlyPool *alloc_only_pool_resize(struct AllocOnlyPool *pool, u32 siz
     if (newPool != NULL) {
         pool->totalSpace = size;
     }
+    if (newPool == NULL) {
+        LOG_ERROR("Alloc only pool realloc failed!");
+    }
     return newPool;
 }
 
@@ -440,17 +322,20 @@ struct MemoryPool *mem_pool_init(u32 size, u32 side) {
     struct MemoryPool *pool = NULL;
 
     size = ALIGN4(size);
-    addr = main_pool_alloc(size + ALIGN16(sizeof(struct MemoryPool)), side);
+    addr = main_pool_alloc(size + sizeof(struct MemoryPool), side);
     if (addr != NULL) {
         pool = (struct MemoryPool *) addr;
 
         pool->totalSpace = size;
-        pool->firstBlock = (struct MemoryBlock *) ((u8 *) addr + ALIGN16(sizeof(struct MemoryPool)));
-        pool->freeList = (struct MemoryBlock *) ((u8 *) addr + ALIGN16(sizeof(struct MemoryPool)));
+        pool->firstBlock = (struct MemoryBlock *) ((u8 *) addr + sizeof(struct MemoryPool));
+        pool->freeList.next = (struct MemoryBlock *) ((u8 *) addr + sizeof(struct MemoryPool));
 
         block = pool->firstBlock;
         block->next = NULL;
         block->size = pool->totalSpace;
+    }
+    if (addr == NULL) {
+        LOG_ERROR("Mem pool init failed!");
     }
     return pool;
 }
@@ -459,7 +344,7 @@ struct MemoryPool *mem_pool_init(u32 size, u32 side) {
  * Allocate from a memory pool. Return NULL if there is not enough space.
  */
 void *mem_pool_alloc(struct MemoryPool *pool, u32 size) {
-    struct MemoryBlock *freeBlock = (struct MemoryBlock *) &pool->freeList;
+    struct MemoryBlock *freeBlock = &pool->freeList;
     void *addr = NULL;
 
     size = ALIGN4(size) + sizeof(struct MemoryBlock);
@@ -479,6 +364,9 @@ void *mem_pool_alloc(struct MemoryPool *pool, u32 size) {
         }
         freeBlock = freeBlock->next;
     }
+    if (addr == NULL) {
+        LOG_ERROR("Mem pool alloc failed!");
+    }
     return addr;
 }
 
@@ -487,20 +375,20 @@ void *mem_pool_alloc(struct MemoryPool *pool, u32 size) {
  */
 void mem_pool_free(struct MemoryPool *pool, void *addr) {
     struct MemoryBlock *block = (struct MemoryBlock *) ((u8 *) addr - sizeof(struct MemoryBlock));
-    struct MemoryBlock *freeList = pool->freeList;
+    struct MemoryBlock *freeList = pool->freeList.next;
 
-    if (pool->freeList == NULL) {
-        pool->freeList = block;
+    if (pool->freeList.next == NULL) {
+        pool->freeList.next = block;
         block->next = NULL;
     } else {
-        if (block < pool->freeList) {
-            if ((u8 *) pool->freeList == (u8 *) block + block->size) {
+        if (block < pool->freeList.next) {
+            if ((u8 *) pool->freeList.next == (u8 *) block + block->size) {
                 block->size += freeList->size;
                 block->next = freeList->next;
-                pool->freeList = block;
+                pool->freeList.next = block;
             } else {
-                block->next = pool->freeList;
-                pool->freeList = block;
+                block->next = pool->freeList.next;
+                pool->freeList.next = block;
             }
         } else {
             while (freeList->next != NULL) {
@@ -532,6 +420,7 @@ void *alloc_display_list(u32 size) {
         gGfxPoolEnd -= size;
         ptr = gGfxPoolEnd;
     } else {
+        LOG_ERROR("Failed to alloc display list!");
     }
     return ptr;
 }
@@ -556,6 +445,7 @@ void func_80278A78(struct MarioAnimation *a, void *b, struct Animation *target) 
     a->targetAnim = target;
 }
 
+// TODO: (Scrub C)
 s32 load_patchable_table(struct MarioAnimation *a, u32 index) {
     s32 ret = FALSE;
     struct MarioAnimDmaRelatedThing *sp20 = a->animDmaTable;

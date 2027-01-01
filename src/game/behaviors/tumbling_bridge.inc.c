@@ -13,11 +13,42 @@ struct Struct8032F34C sTumblingBridgeParams[] = {
 };
 
 void bhv_tumbling_bridge_platform_loop(void) {
+    u8 isLLL = obj_has_behavior(o->parentObj, bhvLllTumblingBridge);
+    if (isLLL && !sync_object_is_initialized(o->oSyncID)) {
+        struct SyncObject* so = sync_object_init(o, SYNC_DISTANCE_ONLY_EVENTS);
+        if (so) {
+            sync_object_init_field_with_size(o, &o->activeFlags, 16);
+            sync_object_init_field(o, &o->oAction);
+            sync_object_init_field(o, &o->oPosX);
+            sync_object_init_field(o, &o->oPosY);
+            sync_object_init_field(o, &o->oPosZ);
+            sync_object_init_field(o, &o->oVelX);
+            sync_object_init_field(o, &o->oVelY);
+            sync_object_init_field(o, &o->oVelZ);
+            sync_object_init_field(o, &o->oFaceAnglePitch);
+            sync_object_init_field(o, &o->oFaceAngleYaw);
+            sync_object_init_field(o, &o->oFaceAngleRoll);
+        }
+    }
+
+    if (o->parentObj != NULL && gCurrCourseNum == COURSE_LLL) {
+        if (o->parentObj->oIntangibleTimer == -1) {
+            cur_obj_hide();
+            o->oIntangibleTimer = o->parentObj->oIntangibleTimer;
+        } else {
+            cur_obj_unhide();
+            o->oIntangibleTimer = o->parentObj->oIntangibleTimer;
+        }
+    }
     switch (o->oAction) {
         case 0:
-            if (gMarioObject->platform == o) {
+            if ((o->oInteractStatus & INT_STATUS_INTERACTED) || gMarioStates[0].marioObj->platform == o) {
                 o->oAction++;
                 o->oTumblingBridgeUnkF4 = random_sign() * 0x80;
+                if (!(o->oInteractStatus & INT_STATUS_INTERACTED)) {
+                    network_send_collect_item(o);
+                }
+                o->oInteractStatus &= ~INT_STATUS_INTERACTED;
             }
             break;
         case 1:
@@ -35,14 +66,24 @@ void bhv_tumbling_bridge_platform_loop(void) {
             o->oGravity = -3.0f;
             cur_obj_rotate_face_angle_using_vel();
             cur_obj_move_using_fvel_and_gravity();
-            if (o->oPosY < o->oFloorHeight - 300.0f)
+            if (o->oPosY < o->oFloorHeight - 300.0f) {
                 o->oAction++;
+                if (isLLL) { network_send_object(o); }
+            }
             break;
         case 3:
             break;
     }
-    if (o->parentObj->oAction == 3)
+    if (o->parentObj->oAction == 3) {
         obj_mark_for_deletion(o);
+        if (isLLL) { network_send_object(o); }
+    }
+
+    if (o->parentObj != NULL && o->parentObj->oIntangibleTimer != -1) {
+        load_object_collision_model();
+    } else if (gCurrCourseNum != COURSE_LLL) {
+        load_object_collision_model();
+    }
 }
 
 void tumbling_bridge_act_1(void) {
@@ -74,7 +115,7 @@ void tumbling_bridge_act_1(void) {
         platformObj = spawn_object_relative(
             0, relativePlatformX, relativePlatformY + relativeInitialPlatformY, relativePlatformZ, o,
             sTumblingBridgeParams[bridgeID].model, bhvTumblingBridgePlatform);
-
+        if (platformObj == NULL) { continue; }
         obj_set_collision_data(platformObj, sTumblingBridgeParams[bridgeID].segAddr);
     }
 
@@ -82,10 +123,13 @@ void tumbling_bridge_act_1(void) {
 }
 
 void tumbling_bridge_act_2(void) {
+    struct Object* player = nearest_player_to_object(o);
+    s32 distanceToPlayer = dist_between_objects(o, player);
+
     cur_obj_hide();
     if (cur_obj_has_behavior(bhvLllTumblingBridge))
         cur_obj_unhide();
-    else if (o->oDistanceToMario > 1200.0f) {
+    else if (distanceToPlayer > 1200.0f) {
         o->oAction = 3;
         cur_obj_unhide();
     }
@@ -97,7 +141,10 @@ void tumbling_bridge_act_3(void) {
 }
 
 void tumbling_bridge_act_0(void) {
-    if (cur_obj_has_behavior(bhvLllTumblingBridge) || o->oDistanceToMario < 1000.0f)
+    struct Object* player = nearest_player_to_object(o);
+    s32 distanceToPlayer = dist_between_objects(o, player);
+
+    if (cur_obj_has_behavior(bhvLllTumblingBridge) || distanceToPlayer < 1000.0f)
         o->oAction = 1;
 }
 
@@ -108,5 +155,12 @@ s16 D_8032F38C[] = { -51, 0,     0, -461, 0,   0, -512, 0,   0,    -2611, 0,
                      0,   -2360, 0, 0,    214, 0, 0,    -50, 1945, 1,     0 };
 
 void bhv_tumbling_bridge_loop(void) {
+    if (!sync_object_is_initialized(o->oSyncID)) {
+        struct SyncObject* so = sync_object_init(o, SYNC_DISTANCE_ONLY_EVENTS);
+        if (so) {
+            sync_object_init_field(o, &o->oIntangibleTimer);
+        }
+    }
+
     cur_obj_call_action_function(sTumblingBridgeActions);
 }

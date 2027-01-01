@@ -88,12 +88,18 @@ void bhv_lll_bowser_puzzle_spawn_piece(s16 model, const BehaviorScript *behavior
                                        f32 xOffset, f32 zOffset,
                                        s8 initialAction, s8 *actionList) {
     struct Object *puzzlePiece = spawn_object(o, model, behavior);
+    if (puzzlePiece == NULL) { return; }
     puzzlePiece->oPosX += xOffset;
     puzzlePiece->oPosY += 50.0f;
     puzzlePiece->oPosZ += zOffset;
     puzzlePiece->oAction = initialAction; // This action never gets executed.
     puzzlePiece->oBowserPuzzlePieceActionList = actionList;
     puzzlePiece->oBowserPuzzlePieceNextAction = actionList;
+    puzzlePiece->oTimer = 0;
+    puzzlePiece->areaTimerType = AREA_TIMER_TYPE_LOOP;
+    puzzlePiece->areaTimer = 0;
+    puzzlePiece->areaTimerDuration = 650;
+    puzzlePiece->areaTimerRunOnceCallback = load_object_collision_model;
 }
 
 /**
@@ -120,13 +126,25 @@ void bhv_lll_bowser_puzzle_spawn_pieces(f32 pieceWidth) {
 void bhv_lll_bowser_puzzle_loop(void) {
     s32 i;
     UNUSED struct Object *sp28;
+    struct Object* player = nearest_player_to_object(o);
+    s32 distanceToPlayer = dist_between_objects(o, player);
+
+    if (!sync_object_is_initialized(o->oSyncID)) {
+        struct SyncObject *so = sync_object_init(o, SYNC_DISTANCE_ONLY_EVENTS);
+        if (so) {
+            sync_object_init_field(o, &o->oAction);
+            sync_object_init_field(o, &o->oPrevAction);
+            sync_object_init_field(o, &o->oBowserPuzzleCompletionFlags);
+        }
+    }
+
     switch (o->oAction) {
         case BOWSER_PUZZLE_ACT_SPAWN_PIECES:
             bhv_lll_bowser_puzzle_spawn_pieces(480.0f);
             break;
         case BOWSER_PUZZLE_ACT_WAIT_FOR_COMPLETE:
             // If both completion flags are set and Mario is within 1000 units...
-            if (o->oBowserPuzzleCompletionFlags == 3 && o->oDistanceToMario < 1000.0f) {
+            if (o->oBowserPuzzleCompletionFlags == 3 && distanceToPlayer < 1000.0f) {
                 // Spawn 5 coins.
                 for (i = 0; i < 5; i++)
                     sp28 = spawn_object(o, MODEL_YELLOW_COIN, bhvSingleCoinGetsSpawned);
@@ -136,6 +154,7 @@ void bhv_lll_bowser_puzzle_loop(void) {
 
                 // Go to next action so we don't spawn 5 coins ever again.
                 o->oAction++;
+                network_send_object(o);
             }
             break;
         case BOWSER_PUZZLE_ACT_DONE:
@@ -161,14 +180,15 @@ void bhv_lll_bowser_puzzle_piece_action_1(void) {
  * Update the puzzle piece.
  */
 void bhv_lll_bowser_puzzle_piece_update(void) {
-    s8 *nextAction = o->oBowserPuzzlePieceNextAction;
+    s8* nextAction = o->oBowserPuzzlePieceNextAction;
 
     // If Mario is standing on this puzzle piece, set a flag in the parent.
-    if (gMarioObject->platform == o)
+    if (cur_obj_is_any_player_on_platform())
         o->parentObj->oBowserPuzzleCompletionFlags = 1;
 
     // If we should advance to the next action...
     if (o->oBowserPuzzlePieceContinuePerformingAction == 0) {
+
         // Start doing the next action.
         cur_obj_change_action(*nextAction);
 

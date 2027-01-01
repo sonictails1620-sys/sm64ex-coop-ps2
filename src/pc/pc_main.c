@@ -32,6 +32,8 @@
 #include "configfile.h"
 
 #include "compat.h"
+#include "network/network.h"
+#include "network/local_coop_ps2.h"
 
 #define CONFIG_FILE "sm64config.txt"
 
@@ -43,6 +45,7 @@
 # include <loadfile.h>
 # include <sbv_patches.h>
 # include <ps2_filesystem_driver.h>
+# include <ps2_net_driver.h>
 # include "ps2_memcard.h"
 #endif
 
@@ -102,6 +105,8 @@ static inline void audio_frame(void) {
 
 void produce_one_frame(void) {
     gfx_start_frame();
+    ps2_coop_update_local_p2();
+    network_update();
     game_loop_one_iteration();
     audio_frame();
     gfx_end_frame();
@@ -160,11 +165,13 @@ static void init_drivers() {
     // But also require to load manually the memcard driver, as maybe the game is running on a different unit
     // and we're using the memory card to save/load game data
     init_memcard_driver(true);
+    init_ps2ip_driver(true);
     ps2_memcard_init();
 }
 
 static void deinit_drivers() {
     deinit_memcard_driver(true);
+    init_ps2ip_driver(true);
     deinit_only_boot_ps2_filesystem_driver();
 }
 #endif
@@ -254,7 +261,9 @@ void main_func(void) {
     thread5_game_loop(NULL);
 #ifdef TARGET_WEB
     /*for (int i = 0; i < atoi(argv[1]); i++) {
-        game_loop_one_iteration();
+        ps2_coop_update_local_p2();
+    network_update();
+    game_loop_one_iteration();
     }*/
     inited = 1;
 #else

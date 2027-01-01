@@ -36,12 +36,13 @@ struct ObjectHitbox sBookSwitchHitbox = {
 };
 
 void flying_bookend_act_0(void) {
-    if (obj_is_near_to_and_facing_mario(400.0f, 0x3000)) {
+    struct MarioState* marioState = nearest_mario_state_to_object(o);
+    if (obj_is_near_to_and_facing_mario(marioState, 400.0f, 0x3000)) {
         cur_obj_play_sound_2(SOUND_OBJ_DEFAULT_DEATH);
         o->oAction = 1;
         o->oBookendUnkF4 = o->oFaceAnglePitch + 0x7FFF;
         o->oBookendUnkF8 = o->oFaceAngleRoll - 0x7FFF;
-        cur_obj_set_model(MODEL_BOOKEND_PART);
+        cur_obj_set_model(smlua_model_util_load(E_MODEL_BOOKEND_PART));
     }
 }
 
@@ -68,13 +69,17 @@ void flying_bookend_act_1(void) {
 }
 
 void flying_bookend_act_2(void) {
+    struct MarioState* marioState = nearest_mario_state_to_object(o);
+    struct Object* player = marioState->marioObj;
+    s32 angleToPlayer = obj_angle_to_object(o, player);
+
     cur_obj_init_animation_with_sound(1);
     cur_obj_update_floor_and_walls();
 
     if (o->oForwardVel == 0.0f) {
-        obj_turn_pitch_toward_mario(120.0f, 1000);
+        obj_turn_pitch_toward_mario(marioState, 120.0f, 1000);
         o->oFaceAnglePitch = o->oMoveAnglePitch + 0x7FFF;
-        cur_obj_rotate_yaw_toward(o->oAngleToMario, 1000);
+        cur_obj_rotate_yaw_toward(angleToPlayer, 1000);
 
         if (o->oTimer > 30) {
             obj_compute_vel_from_move_pitch(50.0f);
@@ -128,13 +133,23 @@ void bhv_flying_bookend_loop(void) {
 }
 
 void bhv_bookend_spawn_loop(void) {
-    struct Object *sp1C;
+    if (!sync_object_is_initialized(o->oSyncID)) { sync_object_init(o, SYNC_DISTANCE_ONLY_EVENTS); }
+
+    struct MarioState* marioState = nearest_mario_state_to_object(o);
+    if (marioState->playerIndex != 0) { return; }
+
+    struct Object* book;
 
     if (!(o->activeFlags & ACTIVE_FLAG_IN_DIFFERENT_ROOM)) {
-        if (o->oTimer > 40 && obj_is_near_to_and_facing_mario(600.0f, 0x2000)) {
-            sp1C = spawn_object(o, MODEL_BOOKEND, bhvFlyingBookend);
-            if (sp1C != NULL) {
-                sp1C->oAction = 3;
+        if (o->oTimer > 40 && obj_is_near_to_and_facing_mario(marioState, 600.0f, 0x2000)) {
+            book = spawn_object(o, MODEL_BOOKEND, bhvFlyingBookend);
+            if (book != NULL) {
+                book->oAction = 3;
+
+                struct Object* spawn_objects[] = { book };
+                u32 models[] = { MODEL_BOOKEND };
+                network_send_spawn_objects(spawn_objects, models, 1);
+
                 cur_obj_play_sound_2(SOUND_OBJ_DEFAULT_DEATH);
             }
             o->oTimer = 0;
@@ -143,44 +158,66 @@ void bhv_bookend_spawn_loop(void) {
 }
 
 void bookshelf_manager_act_0(void) {
+    // spawn book switches
+
     s32 val04;
 
-    if (!(o->activeFlags & ACTIVE_FLAG_IN_DIFFERENT_ROOM)) {
+    //if (!(o->activeFlags & ACTIVE_FLAG_IN_DIFFERENT_ROOM)) {
         for (val04 = 0; val04 < 3; val04++) {
-            spawn_object_relative(val04, D_80331B30[val04].unk00, D_80331B30[val04].unk02, 0, o,
-                                  MODEL_BOOKEND, bhvBookSwitch);
+            spawn_object_relative(val04, D_80331B30[val04].unk00, D_80331B30[val04].unk02, 0, o, MODEL_BOOKEND, bhvBookSwitch);
         }
 
         o->oAction = 1;
-    }
+    //}
 }
 
 void bookshelf_manager_act_1(void) {
+    // wait until mario is near
+
+    struct MarioState* marioState = nearest_mario_state_to_object(o);
+    struct SyncObject* so = sync_object_get(o->oSyncID);
     if (o->oBookSwitchManagerUnkF8 == 0) {
-        if (obj_is_near_to_and_facing_mario(500.0f, 0x3000)) {
+        if (so && so->owned && obj_is_near_to_and_facing_mario(marioState, 500.0f, 0x3000)) {
             o->oBookSwitchManagerUnkF8 = 1;
+            network_send_object(o);
         }
-    } else if (o->oTimer > 60) {
+    } else if (o->oTimer > 60 && so && so->owned) {
         o->oAction = 2;
         o->oBookSwitchManagerUnkF8 = 0;
+        network_send_object(o);
     }
 }
 
 void bookshelf_manager_act_2(void) {
-    if (!(o->activeFlags & ACTIVE_FLAG_IN_DIFFERENT_ROOM)) {
+    // detect if we can open, and open bookshelf if we should
+
+    //if (!(o->activeFlags & ACTIVE_FLAG_IN_DIFFERENT_ROOM)) {
+        struct SyncObject* so = sync_object_get(o->oSyncID);
         if (o->oBookSwitchManagerUnkF4 < 0) {
             if (o->oTimer > 30) {
-                o->oBookSwitchManagerUnkF4 = o->oBookSwitchManagerUnkF8 = 0;
+                if (so && so->owned) {
+                    o->oBookSwitchManagerUnkF4 = o->oBookSwitchManagerUnkF8 = 0;
+                    network_send_object(o);
+                }
             } else if (o->oTimer > 10) {
-                o->oBookSwitchManagerUnkF8 = 1;
+                if (so && so->owned) {
+                    o->oBookSwitchManagerUnkF8 = 1;
+                    network_send_object(o);
+                }
             }
         } else {
             if (o->oBookSwitchManagerUnkF4 >= 3) {
                 if (o->oTimer > 100) {
-                    o->parentObj = cur_obj_nearest_object_with_behavior(bhvHauntedBookshelf);
-                    o->parentObj->oAction = 1;
-                    o->oPosX = o->parentObj->oPosX;
-                    o->oAction = 3;
+                    if (so && so->owned) {
+                        o->parentObj = cur_obj_nearest_object_with_behavior(bhvHauntedBookshelf);
+                        o->oAction = 3;
+                        network_send_object(o);
+                        if (o->parentObj != NULL) {
+                            o->parentObj->oAction = 1;
+                            o->oPosX = o->parentObj->oPosX;
+                            network_send_object(o->parentObj);
+                        }
+                    }
                 } else if (o->oTimer == 30) {
                     play_puzzle_jingle();
                 }
@@ -188,29 +225,68 @@ void bookshelf_manager_act_2(void) {
                 o->oTimer = 0;
             }
         }
-    } else {
-        o->oAction = 4;
-    }
+    //}
 }
 
 void bookshelf_manager_act_3(void) {
+    // opening bookshelf
+
+    if (o->parentObj == NULL || o->parentObj->behavior != smlua_override_behavior(bhvHauntedBookshelf)) {
+        o->parentObj = cur_obj_nearest_object_with_behavior(bhvHauntedBookshelf);
+    }
+
+    struct SyncObject* so = sync_object_get(o->oSyncID);
     if (o->oTimer > 85) {
-        o->oAction = 4;
-    } else {
+        if (so && so->owned) {
+            o->oAction = 4;
+            network_send_object(o);
+        }
+    } else if (o->parentObj != NULL) {
         o->oForwardVel = o->parentObj->oPosX - o->oPosX;
         o->oPosX = o->parentObj->oPosX;
     }
 }
 
 void bookshelf_manager_act_4(void) {
+    // bookshelf is done opening
+
+    struct SyncObject* so = sync_object_get(o->oSyncID);
     if (o->oBookSwitchManagerUnkF4 >= 3) {
         obj_mark_for_deletion(o);
-    } else {
+    } else if (so && so->owned) {
         o->oAction = 0;
+        network_send_object(o);
     }
 }
 
+void bhv_haunted_bookshelf_manager_override_ownership(u8* shouldOverride, u8* shouldOwn) {
+    *shouldOverride = TRUE;
+    *shouldOwn = get_network_player_smallest_global() == gNetworkPlayerLocal;
+}
+
+static u8 bhv_haunted_bookshelf_manager_ignore_if_true(void) {
+    struct SyncObject* so = sync_object_get(o->oSyncID);
+    if (!so) { return true; }
+    return so->owned;
+}
+
 void bhv_haunted_bookshelf_manager_loop(void) {
+    if (!sync_object_is_initialized(o->oSyncID)) {
+        struct SyncObject* so = sync_object_init(o, SYNC_DISTANCE_ONLY_EVENTS);
+        if (so) {
+            so->syncDeathEvent = FALSE;
+            so->override_ownership = bhv_haunted_bookshelf_manager_override_ownership;
+            so->ignore_if_true = bhv_haunted_bookshelf_manager_ignore_if_true;
+            sync_object_init_field_with_size(o, &o->activeFlags, 16);
+            sync_object_init_field(o, &o->oAction);
+            sync_object_init_field(o, &o->oBookSwitchManagerUnkF8);
+            sync_object_init_field(o, &o->oBookSwitchManagerUnkF4);
+            sync_object_init_field(o, &o->oTimer);
+            sync_object_init_field(o, &o->oPosX);
+            sync_object_init_field(o, &o->oForwardVel);
+        }
+    }
+
     switch (o->oAction) {
         case 0:
             bookshelf_manager_act_0();
@@ -231,10 +307,30 @@ void bhv_haunted_bookshelf_manager_loop(void) {
 }
 
 void bhv_book_switch_loop(void) {
+    if (!sync_object_is_initialized(o->oSyncID)) {
+        struct SyncObject* so = sync_object_init(o, SYNC_DISTANCE_ONLY_EVENTS);
+        if (so) {
+            so->override_ownership = bhv_haunted_bookshelf_manager_override_ownership;
+            so->ignore_if_true = bhv_haunted_bookshelf_manager_ignore_if_true;
+
+            sync_object_init_field(o, &o->oAction);
+            sync_object_init_field(o, &o->oBookSwitchUnkF4);
+            sync_object_init_field(o, &o->oIntangibleTimer);
+            sync_object_init_field(o, &o->oPosX);
+            sync_object_init_field(o, &o->oPosZ);
+            sync_object_init_field(o, &o->oTimer);
+        }
+    }
+
     s32 sp3C;
-    struct Object *sp38;
+    struct Object* book;
     s16 sp36;
     s16 sp34;
+
+    struct MarioState* marioState = nearest_mario_state_to_object(o);
+    struct Object* player = marioState->marioObj;
+    s32 distanceToPlayer = dist_between_objects(o, player);
+    struct SyncObject* so = sync_object_get(o->oSyncID);
 
     o->header.gfx.scale[0] = 2.0f;
     o->header.gfx.scale[1] = 0.9f;
@@ -244,13 +340,17 @@ void bhv_book_switch_loop(void) {
     } else {
         sp3C = obj_check_attacks(&sBookSwitchHitbox, o->oAction);
         if (o->parentObj->oBookSwitchManagerUnkF8 != 0 || o->oAction == 1) {
-            if (o->oDistanceToMario < 100.0f) {
+            if (distanceToPlayer < 100.0f) {
                 cur_obj_become_tangible();
             } else {
                 cur_obj_become_intangible();
             }
 
-            o->oAction = 1;
+            if (so && so->owned && o->oAction != 1) {
+                o->oAction = 1;
+                network_send_object(o);
+            }
+
             if (o->oBookSwitchUnkF4 == 0.0f) {
                 cur_obj_play_sound_2(SOUND_OBJ_DEFAULT_DEATH);
             }
@@ -258,7 +358,10 @@ void bhv_book_switch_loop(void) {
             if (approach_f32_ptr(&o->oBookSwitchUnkF4, 50.0f, 20.0f)) {
                 if (o->parentObj->oBookSwitchManagerUnkF4 >= 0 && o->oTimer > 60) {
                     if (sp3C == 1 || sp3C == 2 || sp3C == 6) {
-                        o->oAction = 2;
+                        if (so && so->owned && o->oAction != 2) {
+                            o->oAction = 2;
+                            network_send_object(o);
+                        }
                     }
                 }
             } else {
@@ -269,29 +372,42 @@ void bhv_book_switch_loop(void) {
             if (approach_f32_ptr(&o->oBookSwitchUnkF4, 0.0f, 20.0f)) {
                 if (o->oAction != 0) {
                     if (o->parentObj->oBookSwitchManagerUnkF4 == o->oBehParams2ndByte) {
-                        play_sound(SOUND_GENERAL2_RIGHT_ANSWER, gDefaultSoundArgs);
-                        o->parentObj->oBookSwitchManagerUnkF4 += 1;
+                        play_sound(SOUND_GENERAL2_RIGHT_ANSWER, gGlobalSoundSource);
+                        if (so && so->owned) {
+                            o->parentObj->oBookSwitchManagerUnkF4 += 1;
+                            network_send_object(o->parentObj);
+                        }
                     } else {
                         sp36 = random_u16() & 0x1;
-                        sp34 = gMarioObject->oPosZ + 1.5f * gMarioStates[0].vel[2];
+                        sp34 = player->oPosZ + 1.5f * marioState->vel[2];
 
-                        play_sound(SOUND_MENU_CAMERA_BUZZ, gDefaultSoundArgs);
+                        play_sound(SOUND_MENU_CAMERA_BUZZ, gGlobalSoundSource);
                         if (sp34 > 0) {
                             sp34 = 0;
                         }
 
-                        sp38 = spawn_object_abs_with_rot(o, 0, MODEL_BOOKEND, bhvFlyingBookend,
-                                                         0x1FC * sp36 - 0x8CA, 890, sp34, 0,
-                                                         0x8000 * sp36 + 0x4000, 0);
-
-                        if (sp38 != NULL) {
-                            sp38->oAction = 3;
+                        if (so && so->owned) {
+                            book = spawn_object_abs_with_rot(o, 0, MODEL_BOOKEND, bhvFlyingBookend,
+                                                             0x1FC * sp36 - 0x8CA, 890, sp34, 0,
+                                                             0x8000 * sp36 + 0x4000, 0);
+                            if (book != NULL) {
+                                book->oAction = 3;
+                                struct Object* spawn_objects[] = { book };
+                                u32 models[] = { MODEL_BOOKEND };
+                                network_send_spawn_objects(spawn_objects, models, 1);
+                            }
                         }
 
-                        o->parentObj->oBookSwitchManagerUnkF4 = -1;
+                        if (so && so->owned) {
+                            o->parentObj->oBookSwitchManagerUnkF4 = -1;
+                            network_send_object(o->parentObj);
+                        }
                     }
 
-                    o->oAction = 0;
+                    if (so && so->owned && o->oAction != 0) {
+                        o->oAction = 0;
+                        network_send_object(o);
+                    }
                 }
             }
         }

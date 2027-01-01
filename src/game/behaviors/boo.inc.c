@@ -19,6 +19,31 @@ static s16 sCourtyardBooTripletPositions[][3] = {
     {-210, 70, -210}
 };
 
+static u8 boo_ignore_update(void) {
+    return (o->oHealth == 0);
+}
+
+struct SyncObject* boo_sync_object_init(void) {
+    struct SyncObject *so = sync_object_init(o, 4000.0f);
+    if (so == NULL) { return NULL; }
+    so->ignore_if_true = boo_ignore_update;
+    sync_object_init_field(o, &o->oBooBaseScale);
+    sync_object_init_field(o, &o->oBooNegatedAggressiveness);
+    sync_object_init_field(o, &o->oBooOscillationTimer);
+    sync_object_init_field(o, &o->oBooTargetOpacity);
+    sync_object_init_field(o, &o->oBooTurningSpeed);
+    sync_object_init_field(o, &o->oFaceAngleRoll);
+    sync_object_init_field(o, &o->oFaceAngleYaw);
+    sync_object_init_field(o, &o->oFlags);
+    sync_object_init_field(o, &o->oForwardVel);
+    sync_object_init_field(o, &o->oHealth);
+    sync_object_init_field(o, &o->oInteractStatus);
+    sync_object_init_field(o, &o->oInteractType);
+    sync_object_init_field(o, &o->oOpacity);
+    sync_object_init_field(o, &o->oRoom);
+    return so;
+}
+
 static void boo_stop(void) {
     o->oForwardVel = 0.0f;
     o->oVelY = 0.0f;
@@ -31,11 +56,16 @@ void bhv_boo_init(void) {
 
 static s32 boo_should_be_stopped(void) {
     if (cur_obj_has_behavior(bhvMerryGoRoundBigBoo) || cur_obj_has_behavior(bhvMerryGoRoundBoo)) {
-        if (gMarioOnMerryGoRound == FALSE) {
+        for (s32 i = 0; i < MAX_PLAYERS; i++) {
+            if (!is_player_active(&gMarioStates[i])) { continue; }
+            if (gMarioStates[i].currentRoom == BBH_DYNAMIC_SURFACE_ROOM || gMarioStates[i].currentRoom == BBH_NEAR_MERRY_GO_ROUND_ROOM) { return FALSE; }
+        }
+        return TRUE;
+        /*if (!gMarioOnMerryGoRound) {
             return TRUE;
         } else {
             return FALSE;
-        }
+        }*/
     } else {
         if (o->activeFlags & ACTIVE_FLAG_IN_DIFFERENT_ROOM) {
             return TRUE;
@@ -52,6 +82,15 @@ static s32 boo_should_be_stopped(void) {
 }
 
 static s32 boo_should_be_active(void) {
+    struct MarioState* marioState = nearest_mario_state_to_object(o);
+    s32 distanceToPlayer = dist_between_objects(o, marioState->marioObj);
+
+    u8 inRoom = FALSE;
+    for (s32 i = 0; i < MAX_PLAYERS; i++) {
+        if (!is_player_active(&gMarioStates[i])) { continue; }
+        if (gMarioStates[i].currentRoom == o->oRoom || gMarioStates[i].currentRoom == 0) { inRoom = TRUE; }
+    }
+
     f32 activationRadius;
 
     if (cur_obj_has_behavior(bhvBalconyBigBoo)) {
@@ -67,14 +106,11 @@ static s32 boo_should_be_active(void) {
             return FALSE;
         }
     } else if (o->oRoom == -1) {
-        if (o->oDistanceToMario < activationRadius) {
+        if (distanceToPlayer < activationRadius) {
             return TRUE;
         }
     } else if (!boo_should_be_stopped()) {
-        if (
-            o->oDistanceToMario < activationRadius &&
-            (o->oRoom == gMarioCurrentRoom || gMarioCurrentRoom == 0)
-        ) {
+        if (distanceToPlayer < activationRadius && inRoom) {
             return TRUE;
         }
     }
@@ -99,7 +135,7 @@ void bhv_courtyard_boo_triplet_init(void) {
                 MODEL_BOO,
                 bhvGhostHuntBoo
             );
-
+            if (boo == NULL) { continue; }
             boo->oMoveAngleYaw = random_u16();
         }
     }
@@ -141,8 +177,11 @@ static void boo_oscillate(s32 ignoreOpacity) {
 }
 
 static s32 boo_vanish_or_appear(void) {
-    s16 relativeAngleToMario = abs_angle_diff(o->oAngleToMario, o->oMoveAngleYaw);
-    s16 relativeMarioFaceAngle = abs_angle_diff(o->oMoveAngleYaw, gMarioObject->oFaceAngleYaw);
+    struct Object* player = nearest_player_to_object(o);
+    s32 angleToPlayer = obj_angle_to_object(o, player);
+
+    s16 relativeAngleToMario = abs_angle_diff(angleToPlayer, o->oMoveAngleYaw);
+    s16 relativeMarioFaceAngle = abs_angle_diff(o->oMoveAngleYaw, player->oFaceAngleYaw);
     // magic?
     s16 relativeAngleToMarioThreshhold = 0x1568;
     s16 relativeMarioFaceAngleThreshhold = 0x6b58;
@@ -150,10 +189,7 @@ static s32 boo_vanish_or_appear(void) {
 
     o->oVelY = 0.0f;
 
-    if (
-        relativeAngleToMario > relativeAngleToMarioThreshhold ||
-        relativeMarioFaceAngle < relativeMarioFaceAngleThreshhold
-    ) {
+    if (relativeAngleToMario > relativeAngleToMarioThreshhold || relativeMarioFaceAngle < relativeMarioFaceAngleThreshhold) {
         if (o->oOpacity == 40) {
             o->oBooTargetOpacity = 255;
             cur_obj_play_sound_2(SOUND_OBJ_BOO_LAUGH_LONG);
@@ -170,14 +206,17 @@ static s32 boo_vanish_or_appear(void) {
 }
 
 static void boo_set_move_yaw_for_during_hit(s32 hurt) {
+    struct Object* player = nearest_player_to_object(o);
+    s32 angleToPlayer = obj_angle_to_object(o, player);
+
     cur_obj_become_intangible();
 
     o->oFlags &= ~OBJ_FLAG_SET_FACE_YAW_TO_MOVE_YAW;
     o->oBooMoveYawBeforeHit = (f32) o->oMoveAngleYaw;
 
     if (hurt != FALSE) {
-        o->oBooMoveYawDuringHit = gMarioObject->oMoveAngleYaw;
-    } else if (coss((s16)o->oMoveAngleYaw - (s16)o->oAngleToMario) < 0.0f) {
+        o->oBooMoveYawDuringHit = player->oMoveAngleYaw;
+    } else if (coss((s16)o->oMoveAngleYaw - (s16)angleToPlayer) < 0.0f) {
         o->oBooMoveYawDuringHit = o->oMoveAngleYaw;
     } else {
         o->oBooMoveYawDuringHit = (s16)(o->oMoveAngleYaw + 0x8000);
@@ -261,11 +300,13 @@ static s32 big_boo_update_during_nonlethal_hit(f32 a0) {
 // called every frame once mario lethally hits the boo until the boo is deleted,
 // returns whether death is complete
 static s32 boo_update_during_death(void) {
+    struct Object* player = nearest_player_to_object(o);
+
     struct Object *parentBigBoo;
 
     if (o->oTimer == 0) {
         o->oForwardVel = 40.0f;
-        o->oMoveAngleYaw = gMarioObject->oMoveAngleYaw;
+        o->oMoveAngleYaw = player->oMoveAngleYaw;
         o->oBooDeathStatus = BOO_DEATH_STATUS_DYING;
         o->oFlags &= ~OBJ_FLAG_SET_FACE_YAW_TO_MOVE_YAW;
     } else {
@@ -312,7 +353,7 @@ static s32 boo_get_attack_status(void) {
     s32 attackStatus = BOO_NOT_ATTACKED;
 
     if (o->oInteractStatus & INT_STATUS_INTERACTED) {
-        if ((o->oInteractStatus & INT_STATUS_WAS_ATTACKED) && obj_has_attack_type(ATTACK_FROM_ABOVE) == FALSE) {
+        if ((o->oInteractStatus & INT_STATUS_WAS_ATTACKED) && !obj_has_attack_type(ATTACK_FROM_ABOVE)) {
             cur_obj_become_intangible();
 
             o->oInteractStatus = 0;
@@ -334,29 +375,35 @@ static s32 boo_get_attack_status(void) {
 
 // boo idle/chasing movement?
 static void boo_chase_mario(f32 a0, s16 a1, f32 a2) {
+    struct MarioState* marioState = nearest_mario_state_to_object(o);
+    struct Object* player = marioState->marioObj;
+    s32 angleToPlayer = obj_angle_to_object(o, player);
+
     f32 sp1C;
     s16 sp1A;
 
     if (boo_vanish_or_appear()) {
         o->oInteractType = 0x8000;
 
-        if (cur_obj_lateral_dist_from_mario_to_home() > 1500.0f) {
+
+        u8 isMerryGoRoundBoo = (cur_obj_has_behavior(bhvMerryGoRoundBigBoo) || cur_obj_has_behavior(bhvMerryGoRoundBoo));
+        if (!isMerryGoRoundBoo && cur_obj_lateral_dist_from_obj_to_home(player) > 1500.0f) {
             sp1A = cur_obj_angle_to_home();
         } else {
-            sp1A = o->oAngleToMario;
+            sp1A = angleToPlayer;
         }
 
         cur_obj_rotate_yaw_toward(sp1A, a1);
         o->oVelY = 0.0f;
 
-        if (mario_is_in_air_action() == 0) {
-            sp1C = o->oPosY - gMarioObject->oPosY;
+        if (mario_is_in_air_action(marioState) == 0) {
+            sp1C = o->oPosY - player->oPosY;
             if (a0 < sp1C && sp1C < 500.0f) {
-                o->oVelY = increment_velocity_toward_range(o->oPosY, gMarioObject->oPosY + 50.0f, 10.f, 2.0f);
+                o->oVelY = increment_velocity_toward_range(o->oPosY, player->oPosY + 50.0f, 10.f, 2.0f);
             }
         }
 
-        cur_obj_set_vel_from_mario_vel(10.0f - o->oBooNegatedAggressiveness, a2);
+        cur_obj_set_vel_from_mario_vel(marioState, 10.0f - o->oBooNegatedAggressiveness, a2);
 
         if (o->oForwardVel != 0.0f) {
             boo_oscillate(FALSE);
@@ -453,22 +500,25 @@ static void boo_act_3(void) {
     }
 }
 
+u8 boo_act_4_continue_dialog(void) { return o->oAction == 4; }
+
 // Called when a Go on a Ghost Hunt boo dies
 static void boo_act_4(void) {
     s32 dialogID;
 
     // If there are no remaining "minion" boos, show the dialog of the Big Boo
     if (cur_obj_nearest_object_with_behavior(bhvGhostHuntBoo) == NULL) {
-        dialogID = DIALOG_108;
+        dialogID = gBehaviorValues.dialogs.GhostHuntAfterDialog;
     } else {
-        dialogID = DIALOG_107;
+        dialogID = gBehaviorValues.dialogs.GhostHuntDialog;
     }
 
-    if (cur_obj_update_dialog(2, 2, dialogID, 0)) {
+    struct MarioState* marioState = nearest_mario_state_to_object(o);
+    if (marioState->playerIndex != 0 || cur_obj_update_dialog(&gMarioStates[0], 2, 2, dialogID, 0, boo_act_4_continue_dialog)) {
         create_sound_spawner(SOUND_OBJ_DYING_ENEMY1);
         obj_mark_for_deletion(o);
 
-        if (dialogID == DIALOG_108) { // If the Big Boo should spawn, play the jingle
+        if (dialogID == (s32) gBehaviorValues.dialogs.GhostHuntAfterDialog) { // If the Big Boo should spawn, play the jingle
             play_puzzle_jingle();
         }
     }
@@ -484,6 +534,19 @@ static void (*sBooActions[])(void) = {
 };
 
 void bhv_boo_loop(void) {
+    if (o->oAction < 3) {
+        if (!sync_object_is_initialized(o->oSyncID)) {
+            struct SyncObject* so = boo_sync_object_init();
+            if (so) { so->syncDeathEvent = FALSE; }
+        }
+    }
+    else {
+        if (sync_object_is_initialized(o->oSyncID)) {
+            network_send_object_reliability(o, TRUE);
+            sync_object_forget(o->oSyncID);
+        }
+    }
+
     //PARTIAL_UPDATE
 
     cur_obj_update_floor_and_walls();
@@ -499,6 +562,8 @@ void bhv_boo_loop(void) {
 
     o->oInteractStatus = 0;
 }
+
+static u8 bigBooActivated = FALSE;
 
 static void big_boo_act_0(void) {
     if (cur_obj_has_behavior(bhvBalconyBigBoo)) {
@@ -516,6 +581,7 @@ static void big_boo_act_0(void) {
     if (boo_should_be_active() && o->oBigBooNumMinionBoosKilled >= 5) {
 #endif
         o->oAction = 1;
+        bigBooActivated = TRUE;
 
         cur_obj_set_pos_to_home();
         o->oMoveAngleYaw = o->oBooInitialMoveYaw;
@@ -554,7 +620,14 @@ static void big_boo_act_1(void) {
 
     // redundant; this check is in boo_should_be_stopped
     if (cur_obj_has_behavior(bhvMerryGoRoundBigBoo)) {
-        if (gMarioOnMerryGoRound == FALSE) {
+        u8 inRoom = FALSE;
+        for (s32 i = 0; i < MAX_PLAYERS; i++) {
+            if (!is_player_active(&gMarioStates[i])) { continue; }
+            if (gMarioStates[i].currentRoom == BBH_DYNAMIC_SURFACE_ROOM || gMarioStates[i].currentRoom == BBH_NEAR_MERRY_GO_ROUND_ROOM) { inRoom = TRUE; }
+        }
+
+        //if (!gMarioOnMerryGoRound) {
+        if (!inRoom) {
             o->oAction = 0;
         }
     } else if (boo_should_be_stopped()) {
@@ -581,17 +654,20 @@ static void big_boo_act_2(void) {
 }
 
 static void big_boo_spawn_ghost_hunt_star(void) {
-    spawn_default_star(980.0f, 1100.0f, 250.0f);
+    f32* starPos = gLevelValues.starPositions.GhostHuntBooStarPos;
+    spawn_default_star(starPos[0], starPos[1], starPos[2]);
 }
 
 static void big_boo_spawn_balcony_star(void) {
-    spawn_default_star(700.0f, 3200.0f, 1900.0f);
+    f32* starPos = gLevelValues.starPositions.BalconyBooStarPos;
+    spawn_default_star(starPos[0], starPos[1], starPos[2]);
 }
 
 static void big_boo_spawn_merry_go_round_star(void) {
     struct Object *merryGoRound;
 
-    spawn_default_star(-1600.0f, -2100.0f, 205.0f);
+    f32* starPos = gLevelValues.starPositions.MerryGoRoundStarPos;
+    spawn_default_star(starPos[0], starPos[1], starPos[2]);
 
     merryGoRound = cur_obj_nearest_object_with_behavior(bhvMerryGoRound);
 
@@ -605,7 +681,7 @@ static void big_boo_act_3(void) {
         o->oHealth--;
     }
 
-    if (o->oHealth == 0) {
+    if (o->oHealth <= 0) {
         if (boo_update_during_death()) {
             cur_obj_disable();
 
@@ -638,15 +714,21 @@ static void big_boo_act_4(void) {
     boo_stop();
 #endif
 
+    struct Object* player = nearest_player_to_object(o);
+    s32 distanceToPlayer = dist_between_objects(o, player);
+
     if (o->oBehParams2ndByte == 0) {
         obj_set_pos(o, 973, 0, 626);
 
-        if (o->oTimer > 60 && o->oDistanceToMario < 600.0f) {
+        if (o->oTimer > 60 && distanceToPlayer < 600.0f) {
             obj_set_pos(o,  973, 0, 717);
 
-            spawn_object_relative(0, 0, 0,    0, o, MODEL_BBH_STAIRCASE_STEP, bhvBooBossSpawnedBridge);
-            spawn_object_relative(1, 0, 0, -200, o, MODEL_BBH_STAIRCASE_STEP, bhvBooBossSpawnedBridge);
-            spawn_object_relative(2, 0, 0,  200, o, MODEL_BBH_STAIRCASE_STEP, bhvBooBossSpawnedBridge);
+            struct Object* spawnedBridge = cur_obj_nearest_object_with_behavior(bhvBooBossSpawnedBridge);
+            if (spawnedBridge == NULL) {
+                spawn_object_relative(0, 0, 0, 0, o, MODEL_BBH_STAIRCASE_STEP, bhvBooBossSpawnedBridge);
+                spawn_object_relative(1, 0, 0, -200, o, MODEL_BBH_STAIRCASE_STEP, bhvBooBossSpawnedBridge);
+                spawn_object_relative(2, 0, 0, 200, o, MODEL_BBH_STAIRCASE_STEP, bhvBooBossSpawnedBridge);
+            }
 
             obj_mark_for_deletion(o);
         }
@@ -663,7 +745,42 @@ static void (*sBooGivingStarActions[])(void) = {
     big_boo_act_4
 };
 
+u8 big_boo_ignore_update(void) {
+    return o->oHealth == 0 || (cur_obj_has_behavior(bhvGhostHuntBigBoo) && !bigBooActivated);
+}
+
+void big_boo_on_forget(void) {
+    if (o == NULL) { return; }
+    if (o->behavior != smlua_override_behavior(bhvGhostHuntBigBoo)) { return; }
+    struct Object* spawnedBridge = cur_obj_nearest_object_with_behavior(bhvBooBossSpawnedBridge);
+    if (spawnedBridge == NULL && o->oBehParams2ndByte == 0) {
+        obj_set_pos(o, 973, 0, 717);
+        obj_set_angle(o, 0, 0, 0);
+
+        spawn_object_relative(0, 0, 0, 0, o, MODEL_BBH_STAIRCASE_STEP, bhvBooBossSpawnedBridge);
+        spawn_object_relative(1, 0, 0, -200, o, MODEL_BBH_STAIRCASE_STEP, bhvBooBossSpawnedBridge);
+        spawn_object_relative(2, 0, 0, 200, o, MODEL_BBH_STAIRCASE_STEP, bhvBooBossSpawnedBridge);
+    }
+}
+
 void bhv_big_boo_loop(void) {
+    if (o->oAction == 0) {
+        if (!sync_object_is_initialized(o->oSyncID)) {
+            bigBooActivated = FALSE;
+            struct SyncObject* so = boo_sync_object_init();
+            if (so) {
+                so->syncDeathEvent = FALSE;
+                so->ignore_if_true = big_boo_ignore_update;
+                so->on_forget = big_boo_on_forget;
+            }
+        }
+    } else if (o->oHealth <= 0) {
+        if (sync_object_is_initialized(o->oSyncID)) {
+            network_send_object_reliability(o, TRUE);
+            sync_object_forget(o->oSyncID);
+        }
+    }
+
     //PARTIAL_UPDATE
 
     obj_set_hitbox(o, &sBooGivingStarHitbox);
@@ -730,7 +847,9 @@ void bhv_boo_with_cage_init(void) {
         obj_mark_for_deletion(o);
     } else {
         cage = spawn_object(o, MODEL_HAUNTED_CAGE, bhvBooCage);
-        cage->oBehParams = o->oBehParams;
+        if (cage != NULL) {
+            cage->oBehParams = o->oBehParams;
+        }
     }
 }
 
@@ -741,8 +860,8 @@ static void (*sBooWithCageActions[])(void) = {
     boo_with_cage_act_3
 };
 
-void bhv_boo_with_cage_loop(void)
-{
+void bhv_boo_with_cage_loop(void) {
+    if (!sync_object_is_initialized(o->oSyncID)) { boo_sync_object_init(); }
     //PARTIAL_UPDATE
 
     cur_obj_update_floor_and_walls();
@@ -754,14 +873,31 @@ void bhv_boo_with_cage_loop(void)
 }
 
 void bhv_merry_go_round_boo_manager_loop(void) {
+    if (!sync_object_is_initialized(o->oSyncID)) {
+        sync_object_init(o, SYNC_DISTANCE_ONLY_EVENTS);
+        sync_object_init_field(o, &o->oAction);
+        sync_object_init_field(o, &o->oMerryGoRoundBooManagerNumBoosSpawned);
+    }
+
+    struct Object* player = nearest_player_to_object(o);
+    s32 distanceToPlayer = dist_between_objects(o, player);
+
     switch (o->oAction) {
         case 0:
-            if (o->oDistanceToMario < 1000.0f) {
-                if (o->oMerryGoRoundBooManagerNumBoosKilled < 5) {
-                    if (o->oMerryGoRoundBooManagerNumBoosSpawned != 5) {
+            if (distanceToPlayer < 1000.0f) {
+                if (player == gMarioObjects[0] && o->oMerryGoRoundBooManagerNumBoosKilled < 5) {
+                    if (o->oMerryGoRoundBooManagerNumBoosSpawned < 5) {
                         if (o->oMerryGoRoundBooManagerNumBoosSpawned - o->oMerryGoRoundBooManagerNumBoosKilled < 2) {
-                            spawn_object(o, MODEL_BOO, bhvMerryGoRoundBoo);
+                            struct Object* boo = spawn_object(o, MODEL_BOO, bhvMerryGoRoundBoo);
+                            if (boo != NULL) {
+                                sync_object_set_id(boo);
+                                struct Object* spawn_objects[] = { boo };
+                                u32 models[] = { MODEL_BOO };
+                                network_send_spawn_objects(spawn_objects, models, 1);
+                            }
+
                             o->oMerryGoRoundBooManagerNumBoosSpawned++;
+                            network_send_object(o);
                         }
                     }
 
@@ -769,15 +905,24 @@ void bhv_merry_go_round_boo_manager_loop(void) {
                 }
 
                 if (o->oMerryGoRoundBooManagerNumBoosKilled > 4) {
-                    struct Object *boo = spawn_object(o, MODEL_BOO, bhvMerryGoRoundBigBoo);
-                    obj_copy_behavior_params(boo, o);
+                    if (player == gMarioObjects[0]) {
+                        struct Object* boo = spawn_object(o, MODEL_BOO, bhvMerryGoRoundBigBoo);
+                        if (boo != NULL) {
+                            obj_copy_behavior_params(boo, o);
 
-                    o->oAction = 2;
+                            sync_object_set_id(boo);
+                            struct Object* spawn_objects[] = { boo };
+                            u32 models[] = { MODEL_BOO };
+                            network_send_spawn_objects(spawn_objects, models, 1);
+                        }
 
+                        o->oAction = 2;
+                        network_send_object(o);
+                    }
 #ifndef VERSION_JP
                     play_puzzle_jingle();
 #else
-                    play_sound(SOUND_GENERAL2_RIGHT_ANSWER, gDefaultSoundArgs);
+                    play_sound(SOUND_GENERAL2_RIGHT_ANSWER, gGlobalSoundSource);
 #endif
                 }
             }
@@ -803,6 +948,20 @@ void bhv_animated_texture_loop(void) {
 }
 
 void bhv_boo_in_castle_loop(void) {
+    if (!sync_object_is_initialized(o->oSyncID)) { boo_sync_object_init(); }
+
+    struct MarioState* marioState = nearest_mario_state_to_object(o);
+    struct Object* player = marioState->marioObj;
+    s32 distanceToPlayer = dist_between_objects(o, player);
+    s32 angleToPlayer = obj_angle_to_object(o, player);
+
+    u8 inRoom = FALSE;
+    for (s32 i = 0; i < MAX_PLAYERS; i++) {
+        if (!is_player_active(&gMarioStates[i])) { continue; }
+        if (marioState->floor == NULL) { continue; }
+        inRoom = inRoom || (marioState->floor->room == 1);
+    }
+
     s16 targetAngle;
 
     o->oBooBaseScale = 2.0f;
@@ -814,7 +973,7 @@ void bhv_boo_in_castle_loop(void) {
             obj_mark_for_deletion(o);
         }
 
-        if (gMarioCurrentRoom == 1) {
+        if (inRoom) {
             o->oAction++;
         }
     } else if (o->oAction == 1) {
@@ -826,13 +985,13 @@ void bhv_boo_in_castle_loop(void) {
             cur_obj_scale(o->oBooBaseScale);
         }
 
-        if (o->oDistanceToMario < 1000.0f) {
+        if (distanceToPlayer < 1000.0f) {
             o->oAction++;
             cur_obj_play_sound_2(SOUND_OBJ_BOO_LAUGH_LONG);
         }
 
         o->oForwardVel = 0.0f;
-        targetAngle = o->oAngleToMario;
+        targetAngle = angleToPlayer;
     } else {
         cur_obj_forward_vel_approach_upward(32.0f, 1.0f);
 

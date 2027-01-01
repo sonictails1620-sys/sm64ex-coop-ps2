@@ -15,20 +15,28 @@
 #include "interaction.h"
 #include "camera.h"
 #include "level_table.h"
-#include "thread6.h"
+#include "rumble_init.h"
+#include "object_helpers.h"
+#include "obj_behaviors.h"
+#include "level_update.h"
+#include "mario_step.h"
+#include "pc/debuglog.h"
+#include "pc/configfile.h"
+#include "pc/network/network.h"
+#include "pc/lua/smlua.h"
 
-#define POLE_NONE 0
+#define POLE_NONE          0
 #define POLE_TOUCHED_FLOOR 1
-#define POLE_FELL_OFF 2
+#define POLE_FELL_OFF      2
 
-#define HANG_NONE 0
+#define HANG_NONE            0
 #define HANG_HIT_CEIL_OR_OOB 1
-#define HANG_LEFT_CEIL 2
+#define HANG_LEFT_CEIL       2
 
 void add_tree_leaf_particles(struct MarioState *m) {
     f32 leafHeight;
 
-    if (m->usedObj->behavior == segmented_to_virtual(bhvTree)) {
+    if (m->usedObj != NULL && m->usedObj->behavior == segmented_to_virtual(smlua_override_behavior(bhvTree))) {
         // make leaf effect spawn higher on the Shifting Sand Land palm tree
         if (gCurrLevelNum == LEVEL_SSL) {
             leafHeight = 250.0f;
@@ -36,13 +44,13 @@ void add_tree_leaf_particles(struct MarioState *m) {
             leafHeight = 100.0f;
         }
         if (m->pos[1] - m->floorHeight > leafHeight) {
-            m->particleFlags |= PARTICLE_LEAF;
+            set_mario_particle_flags(m, PARTICLE_LEAF, FALSE);
         }
     }
 }
 
 void play_climbing_sounds(struct MarioState *m, s32 b) {
-    s32 isOnTree = (m->usedObj->behavior == segmented_to_virtual(bhvTree));
+    s32 isOnTree = (m->usedObj != NULL && m->usedObj->behavior == segmented_to_virtual(smlua_override_behavior(bhvTree)));
 
     if (b == 1) {
         if (is_anim_past_frame(m, 1)) {
@@ -56,6 +64,16 @@ void play_climbing_sounds(struct MarioState *m, s32 b) {
 }
 
 s32 set_pole_position(struct MarioState *m, f32 offsetY) {
+    if (m->usedObj == NULL) { m->usedObj = cur_obj_find_nearest_pole(); }
+    
+    // This is here so if somehow a pole despawns while you are on it.
+    // You will just drop from it.
+    if (m->usedObj == NULL) {
+        // If Mario is no longer interacting with the pole, stop the pole holding action.
+        set_mario_action(m, ACT_FREEFALL, 0);
+        return POLE_FELL_OFF;
+    }
+
     UNUSED s32 unused1;
     UNUSED s32 unused2;
     UNUSED s32 unused3;
@@ -79,7 +97,7 @@ s32 set_pole_position(struct MarioState *m, f32 offsetY) {
     collided = f32_find_wall_collision(&m->pos[0], &m->pos[1], &m->pos[2], 60.0f, 50.0f);
     collided |= f32_find_wall_collision(&m->pos[0], &m->pos[1], &m->pos[2], 30.0f, 24.0f);
 
-    ceilHeight = vec3f_find_ceil(m->pos, m->pos[1], &ceil);
+    ceilHeight = vec3f_mario_ceil(m->pos, m->pos[1], &ceil);
     if (m->pos[1] > ceilHeight - 160.0f) {
         m->pos[1] = ceilHeight - 160.0f;
         marioObj->oMarioPolePos = m->pos[1] - m->usedObj->oPosY;
@@ -114,6 +132,8 @@ s32 set_pole_position(struct MarioState *m, f32 offsetY) {
 
 s32 act_holding_pole(struct MarioState *m) {
     struct Object *marioObj = m->marioObj;
+    if (m->usedObj == NULL) { m->usedObj = cur_obj_find_nearest_pole(); }
+    if (m->usedObj == NULL) { return FALSE; }
 
 #ifdef VERSION_JP
     if (m->input & INPUT_A_PRESSED) {
@@ -143,13 +163,13 @@ s32 act_holding_pole(struct MarioState *m) {
 
     if (m->controller->stickY > 16.0f) {
         f32 poleTop = m->usedObj->hitboxHeight - 100.0f;
-        void *poleBehavior = virtual_to_segmented(0x13, m->usedObj->behavior);
+        const BehaviorScript *poleBehavior = virtual_to_segmented(0x13, m->usedObj->behavior);
 
         if (marioObj->oMarioPolePos < poleTop - 0.4f) {
             return set_mario_action(m, ACT_CLIMBING_POLE, 0);
         }
 
-        if (poleBehavior != bhvGiantPole && m->controller->stickY > 50.0f) {
+        if (poleBehavior != smlua_override_behavior(bhvGiantPole) && m->controller->stickY > 50.0f) {
             return set_mario_action(m, ACT_TOP_OF_POLE_TRANSITION, 0);
         }
     }
@@ -163,18 +183,16 @@ s32 act_holding_pole(struct MarioState *m) {
         m->faceAngle[1] += marioObj->oMarioPoleYawVel;
         marioObj->oMarioPolePos -= marioObj->oMarioPoleYawVel / 0x100;
 
-        if (m->usedObj->behavior == segmented_to_virtual(bhvTree)) {
+        if (m->usedObj->behavior == segmented_to_virtual(smlua_override_behavior(bhvTree))) {
             //! The Shifting Sand Land palm tree check is done climbing up in
             // add_tree_leaf_particles, but not here, when climbing down.
             if (m->pos[1] - m->floorHeight > 100.0f) {
-                m->particleFlags |= PARTICLE_LEAF;
+                set_mario_particle_flags(m, PARTICLE_LEAF, FALSE);
             }
         }
         play_climbing_sounds(m, 2);
-#ifdef VERSION_SH
-        reset_rumble_timers();
-#endif
-        func_80320A4C(1, marioObj->oMarioPoleYawVel / 0x100 * 2);
+        reset_rumble_timers(m);
+        set_sound_moving_speed(SOUND_BANK_MOVING, marioObj->oMarioPoleYawVel / 0x100 * 2);
     } else {
         marioObj->oMarioPoleYawVel = 0;
         m->faceAngle[1] -= m->controller->stickX * 16.0f;
@@ -188,6 +206,7 @@ s32 act_holding_pole(struct MarioState *m) {
 }
 
 s32 act_climbing_pole(struct MarioState *m) {
+    if (m->usedObj == NULL) { m->usedObj = cur_obj_find_nearest_pole(); }
     s32 sp24;
     struct Object *marioObj = m->marioObj;
     s16 cameraAngle = m->area->camera->yaw;
@@ -225,7 +244,8 @@ s32 act_climbing_pole(struct MarioState *m) {
 }
 
 s32 act_grab_pole_slow(struct MarioState *m) {
-    play_sound_if_no_flag(m, SOUND_MARIO_WHOA, MARIO_MARIO_SOUND_PLAYED);
+    if (m->usedObj == NULL) { m->usedObj = cur_obj_find_nearest_pole(); }
+    play_character_sound_if_no_flag(m, CHAR_SOUND_WHOA, MARIO_MARIO_SOUND_PLAYED);
 
     if (set_pole_position(m, 0.0f) == POLE_NONE) {
         set_mario_animation(m, MARIO_ANIM_GRAB_POLE_SHORT);
@@ -240,8 +260,9 @@ s32 act_grab_pole_slow(struct MarioState *m) {
 
 s32 act_grab_pole_fast(struct MarioState *m) {
     struct Object *marioObj = m->marioObj;
+    if (m->usedObj == NULL) { m->usedObj = cur_obj_find_nearest_pole(); }
 
-    play_sound_if_no_flag(m, SOUND_MARIO_WHOA, MARIO_MARIO_SOUND_PLAYED);
+    play_character_sound_if_no_flag(m, CHAR_SOUND_WHOA, MARIO_MARIO_SOUND_PLAYED);
     m->faceAngle[1] += marioObj->oMarioPoleYawVel;
     marioObj->oMarioPoleYawVel = marioObj->oMarioPoleYawVel * 8 / 10;
 
@@ -250,7 +271,7 @@ s32 act_grab_pole_fast(struct MarioState *m) {
             set_mario_animation(m, MARIO_ANIM_GRAB_POLE_SWING_PART1);
         } else {
             set_mario_animation(m, MARIO_ANIM_GRAB_POLE_SWING_PART2);
-            if (is_anim_at_end(m) != 0) {
+            if (is_anim_at_end(m)) {
                 marioObj->oMarioPoleYawVel = 0;
                 set_mario_action(m, ACT_HOLDING_POLE, 0);
             }
@@ -263,6 +284,7 @@ s32 act_grab_pole_fast(struct MarioState *m) {
 
 s32 act_top_of_pole_transition(struct MarioState *m) {
     struct Object *marioObj = m->marioObj;
+    if (m->usedObj == NULL) { m->usedObj = cur_obj_find_nearest_pole(); }
 
     marioObj->oMarioPoleYawVel = 0;
     if (m->actionArg == 0) {
@@ -272,7 +294,7 @@ s32 act_top_of_pole_transition(struct MarioState *m) {
         }
     } else {
         set_mario_animation(m, MARIO_ANIM_RETURN_FROM_HANDSTAND);
-        if (m->marioObj->header.gfx.unk38.animFrame == 0) {
+        if (m->marioObj->header.gfx.animInfo.animFrame == 0) {
             return set_mario_action(m, ACT_HOLDING_POLE, 0);
         }
     }
@@ -283,6 +305,7 @@ s32 act_top_of_pole_transition(struct MarioState *m) {
 
 s32 act_top_of_pole(struct MarioState *m) {
     UNUSED struct Object *marioObj = m->marioObj;
+    if (m->usedObj == NULL) { m->usedObj = cur_obj_find_nearest_pole(); }
 
     if (m->input & INPUT_A_PRESSED) {
         return set_mario_action(m, ACT_TOP_OF_POLE_JUMP, 0);
@@ -306,9 +329,16 @@ s32 perform_hanging_step(struct MarioState *m, Vec3f nextPos) {
     f32 floorHeight;
     f32 ceilOffset;
 
-    m->wall = resolve_and_return_wall_collisions(nextPos, 50.0f, 50.0f);
+    smlua_call_event_hooks_mario_param(HOOK_BEFORE_PHYS_STEP, m);
+
+    struct WallCollisionData wcd = { 0 };
+    resolve_and_return_wall_collisions_data(nextPos, 50.0f, 50.0f, &wcd);
+    m->wall = (wcd.numWalls > 0)
+            ? wcd.walls[wcd.numWalls - 1]
+            : NULL;
+
     floorHeight = find_floor(nextPos[0], nextPos[1], nextPos[2], &floor);
-    ceilHeight = vec3f_find_ceil(nextPos, floorHeight, &ceil);
+    ceilHeight = vec3f_mario_ceil(nextPos, floorHeight, &ceil);
 
     if (floor == NULL) {
         return HANG_HIT_CEIL_OR_OOB;
@@ -385,13 +415,9 @@ void update_hang_stationary(struct MarioState *m) {
 }
 
 s32 act_start_hanging(struct MarioState *m) {
-#ifdef VERSION_SH
     if (m->actionTimer++ == 0) {
-        queue_rumble_data(5, 80);
+        queue_rumble_data_mario(m, 5, 80);
     }
-#else
-    m->actionTimer++;
-#endif
 
     if ((m->input & INPUT_NONZERO_ANALOG) && m->actionTimer >= 31) {
         return set_mario_action(m, ACT_HANGING, 0);
@@ -405,8 +431,7 @@ s32 act_start_hanging(struct MarioState *m) {
         return set_mario_action(m, ACT_GROUND_POUND, 0);
     }
 
-    //! Crash if Mario's referenced ceiling is NULL (same for other hanging actions)
-    if (m->ceil->type != SURFACE_HANGABLE) {
+    if (m->ceil == NULL || m->ceil->type != SURFACE_HANGABLE) {
         return set_mario_action(m, ACT_FREEFALL, 0);
     }
 
@@ -434,7 +459,7 @@ s32 act_hanging(struct MarioState *m) {
         return set_mario_action(m, ACT_GROUND_POUND, 0);
     }
 
-    if (m->ceil->type != SURFACE_HANGABLE) {
+    if (m->ceil == NULL || m->ceil->type != SURFACE_HANGABLE) {
         return set_mario_action(m, ACT_FREEFALL, 0);
     }
 
@@ -458,7 +483,7 @@ s32 act_hang_moving(struct MarioState *m) {
         return set_mario_action(m, ACT_GROUND_POUND, 0);
     }
 
-    if (m->ceil->type != SURFACE_HANGABLE) {
+    if (m->ceil == NULL || m->ceil->type != SURFACE_HANGABLE) {
         return set_mario_action(m, ACT_FREEFALL, 0);
     }
 
@@ -468,16 +493,14 @@ s32 act_hang_moving(struct MarioState *m) {
         set_mario_animation(m, MARIO_ANIM_MOVE_ON_WIRE_NET_LEFT);
     }
 
-    if (m->marioObj->header.gfx.unk38.animFrame == 12) {
+    if (m->marioObj->header.gfx.animInfo.animFrame == 12) {
         play_sound(SOUND_ACTION_HANGING_STEP, m->marioObj->header.gfx.cameraToObject);
-#ifdef VERSION_SH
-        queue_rumble_data(5, 30);
-#endif
+        queue_rumble_data_mario(m, 5, 30);
     }
 
     if (is_anim_past_end(m)) {
         m->actionArg ^= 1;
-        if (m->input & INPUT_UNKNOWN_5) {
+        if (m->input & INPUT_ZERO_MOVEMENT) {
             return set_mario_action(m, ACT_HANGING, m->actionArg);
         }
     }
@@ -570,7 +593,7 @@ s32 act_ledge_grab(struct MarioState *m) {
         return let_go_of_ledge(m);
     }
 #ifdef VERSION_EU
-    // On PAL, you can't slow climb up ledges while holding A.
+    // On EU, you can't slow climb up ledges while holding A.
     if (m->actionTimer == 10 && (m->input & INPUT_NONZERO_ANALOG) && !(m->input & INPUT_A_DOWN))
 #else
     if (m->actionTimer == 10 && (m->input & INPUT_NONZERO_ANALOG))
@@ -591,7 +614,7 @@ s32 act_ledge_grab(struct MarioState *m) {
     }
 
     if (m->actionArg == 0) {
-        play_sound_if_no_flag(m, SOUND_MARIO_WHOA, MARIO_MARIO_SOUND_PLAYED);
+        play_character_sound_if_no_flag(m, CHAR_SOUND_WHOA, MARIO_MARIO_SOUND_PLAYED);
     }
 
     stop_and_set_height_to_floor(m);
@@ -613,13 +636,13 @@ s32 act_ledge_climb_slow(struct MarioState *m) {
     }
 
     if (m->actionTimer == 10) {
-        play_sound_if_no_flag(m, SOUND_MARIO_EEUH, MARIO_MARIO_SOUND_PLAYED);
+        play_character_sound_if_no_flag(m, CHAR_SOUND_EEUH, MARIO_MARIO_SOUND_PLAYED);
     }
 
     update_ledge_climb(m, MARIO_ANIM_SLOW_LEDGE_GRAB, ACT_IDLE);
 
     update_ledge_climb_camera(m);
-    if (m->marioObj->header.gfx.unk38.animFrame == 17) {
+    if (m->marioObj->header.gfx.animInfo.animFrame == 17) {
         m->action = ACT_LEDGE_CLIMB_SLOW_2;
     }
 
@@ -631,7 +654,7 @@ s32 act_ledge_climb_down(struct MarioState *m) {
         return let_go_of_ledge(m);
     }
 
-    play_sound_if_no_flag(m, SOUND_MARIO_WHOA, MARIO_MARIO_SOUND_PLAYED);
+    play_character_sound_if_no_flag(m, CHAR_SOUND_WHOA, MARIO_MARIO_SOUND_PLAYED);
 
     update_ledge_climb(m, MARIO_ANIM_CLIMB_DOWN_LEDGE, ACT_LEDGE_GRAB);
     m->actionArg = 1;
@@ -644,11 +667,11 @@ s32 act_ledge_climb_fast(struct MarioState *m) {
         return let_go_of_ledge(m);
     }
 
-    play_sound_if_no_flag(m, SOUND_MARIO_UH2, MARIO_MARIO_SOUND_PLAYED);
+    play_character_sound_if_no_flag(m, CHAR_SOUND_UH2, MARIO_MARIO_SOUND_PLAYED);
 
     update_ledge_climb(m, MARIO_ANIM_FAST_LEDGE_GRAB, ACT_IDLE);
 
-    if (m->marioObj->header.gfx.unk38.animFrame == 8) {
+    if (m->marioObj->header.gfx.animInfo.animFrame == 8) {
         play_mario_landing_sound(m, SOUND_ACTION_TERRAIN_LANDING);
     }
     update_ledge_climb_camera(m);
@@ -660,17 +683,40 @@ s32 act_grabbed(struct MarioState *m) {
     if (m->marioObj->oInteractStatus & INT_STATUS_MARIO_UNK2) {
         s32 thrown = (m->marioObj->oInteractStatus & INT_STATUS_MARIO_UNK6) == 0;
 
-        m->faceAngle[1] = m->usedObj->oMoveAngleYaw;
-        vec3f_copy(m->pos, m->marioObj->header.gfx.pos);
-#ifdef VERSION_SH
-        queue_rumble_data(5, 60);
-#endif
+        if (m->usedObj != NULL) {
+            m->faceAngle[1] = m->usedObj->oMoveAngleYaw;
+        }
 
+        vec3f_copy(m->pos, m->marioObj->header.gfx.pos);
+        queue_rumble_data_mario(m, 5, 60);
+
+        m->heldByObj = NULL;
         return set_mario_action(m, (m->forwardVel >= 0.0f) ? ACT_THROWN_FORWARD : ACT_THROWN_BACKWARD,
                                 thrown);
     }
-
+    if (m->usedObj != NULL) { m->heldByObj = m->usedObj; }
     set_mario_animation(m, MARIO_ANIM_BEING_GRABBED);
+
+    // check if they should still be grabbed
+    if (m->playerIndex == 0) {
+        // check if the object holding me is being held
+        u8 heldObjIsHeld = FALSE;
+        if (m->heldByObj != NULL) {
+            for (s32 i = 0; i < MAX_PLAYERS; i++) {
+                if (!is_player_active(&gMarioStates[i])) { continue; }
+                if (gMarioStates[i].heldObj == m->heldByObj) { heldObjIsHeld = TRUE; }
+            }
+        }
+
+        // error state, get out of grab
+        if (heldObjIsHeld || m->heldByObj == NULL || !(m->heldByObj->oInteractStatus | INT_STATUS_GRABBED_MARIO) || (m->heldByObj->usingObj != m->marioObj && m->actionArg != 0)) {
+            m->heldByObj = NULL;
+            return set_mario_action(m, (m->forwardVel >= 0.0f) ? ACT_THROWN_FORWARD : ACT_THROWN_BACKWARD, FALSE);
+        }
+    }
+
+    if (m->actionArg == 0) { m->actionArg = 1; }
+
     return FALSE;
 }
 
@@ -679,84 +725,86 @@ s32 act_in_cannon(struct MarioState *m) {
     s16 startFacePitch = m->faceAngle[0];
     s16 startFaceYaw = m->faceAngle[1];
 
-    switch (m->actionState) {
-        case 0:
-            m->marioObj->header.gfx.node.flags &= ~GRAPH_RENDER_ACTIVE;
-            m->usedObj->oInteractStatus = INT_STATUS_INTERACTED;
+    f32 cannonSensitivity = 5.0f;
 
-            m->statusForCamera->cameraEvent = CAM_EVENT_CANNON;
-            m->statusForCamera->usedObj = m->usedObj;
+    if (m->usedObj != NULL) {
+        switch (m->actionState) {
+            case 0:
+                m->marioObj->header.gfx.node.flags &= ~GRAPH_RENDER_ACTIVE;
+                m->usedObj->oInteractStatus = INT_STATUS_INTERACTED;
 
-            vec3f_set(m->vel, 0.0f, 0.0f, 0.0f);
+                m->statusForCamera->cameraEvent = CAM_EVENT_CANNON;
+                m->statusForCamera->usedObj = m->usedObj;
 
-            m->pos[0] = m->usedObj->oPosX;
-            m->pos[1] = m->usedObj->oPosY + 350.0f;
-            m->pos[2] = m->usedObj->oPosZ;
+                vec3f_set(m->vel, 0.0f, 0.0f, 0.0f);
 
-            m->forwardVel = 0.0f;
+                m->pos[0] = m->usedObj->oPosX;
+                m->pos[1] = m->usedObj->oPosY + 350.0f;
+                m->pos[2] = m->usedObj->oPosZ;
 
-            m->actionState = 1;
-            break;
+                m->forwardVel = 0.0f;
 
-        case 1:
-            if (m->usedObj->oAction == 1) {
-                m->faceAngle[0] = m->usedObj->oMoveAnglePitch;
-                m->faceAngle[1] = m->usedObj->oMoveAngleYaw;
+                m->actionState = 1;
+                break;
 
-                marioObj->oMarioCannonObjectYaw = m->usedObj->oMoveAngleYaw;
-                marioObj->oMarioCannonInputYaw = 0;
+            case 1:
+                if (m->usedObj->oAction == 1) {
+                    m->faceAngle[0] = m->usedObj->oMoveAnglePitch;
+                    m->faceAngle[1] = m->usedObj->oMoveAngleYaw;
 
-                m->actionState = 2;
-            }
-            break;
+                    marioObj->oMarioCannonObjectYaw = m->usedObj->oMoveAngleYaw;
+                    marioObj->oMarioCannonInputYaw = 0;
 
-        case 2:
-            m->faceAngle[0] -= (s16)(m->controller->stickY * 10.0f);
-            marioObj->oMarioCannonInputYaw -= (s16)(m->controller->stickX * 10.0f);
-
-            if (m->faceAngle[0] > 0x38E3) {
-                m->faceAngle[0] = 0x38E3;
-            }
-            if (m->faceAngle[0] < 0) {
-                m->faceAngle[0] = 0;
-            }
-
-            if (marioObj->oMarioCannonInputYaw > 0x4000) {
-                marioObj->oMarioCannonInputYaw = 0x4000;
-            }
-            if (marioObj->oMarioCannonInputYaw < -0x4000) {
-                marioObj->oMarioCannonInputYaw = -0x4000;
-            }
-
-            m->faceAngle[1] = marioObj->oMarioCannonObjectYaw + marioObj->oMarioCannonInputYaw;
-            if (m->input & INPUT_A_PRESSED) {
-                m->forwardVel = 100.0f * coss(m->faceAngle[0]);
-
-                m->vel[1] = 100.0f * sins(m->faceAngle[0]);
-
-                m->pos[0] += 120.0f * coss(m->faceAngle[0]) * sins(m->faceAngle[1]);
-                m->pos[1] += 120.0f * sins(m->faceAngle[0]);
-                m->pos[2] += 120.0f * coss(m->faceAngle[0]) * coss(m->faceAngle[1]);
-
-                play_sound(SOUND_ACTION_FLYING_FAST, m->marioObj->header.gfx.cameraToObject);
-                play_sound(SOUND_OBJ_POUNDING_CANNON, m->marioObj->header.gfx.cameraToObject);
-
-                m->marioObj->header.gfx.node.flags |= GRAPH_RENDER_ACTIVE;
-
-                set_mario_action(m, ACT_SHOT_FROM_CANNON, 0);
-#ifdef VERSION_SH
-                queue_rumble_data(60, 70);
-#endif
-                m->usedObj->oAction = 2;
-                return FALSE;
-            } else {
-                if (m->faceAngle[0] != startFacePitch || m->faceAngle[1] != startFaceYaw) {
-                    play_sound(SOUND_MOVING_AIM_CANNON, m->marioObj->header.gfx.cameraToObject);
-#ifdef VERSION_SH
-                    reset_rumble_timers_2(0);
-#endif
+                    m->actionState = 2;
                 }
-            }
+                break;
+
+            case 2:
+                m->faceAngle[0] -= (s16)(m->controller->stickY * cannonSensitivity);
+                marioObj->oMarioCannonInputYaw -= (s16)(m->controller->stickX * cannonSensitivity);
+
+                if (m->faceAngle[0] > 0x38E3) {
+                    m->faceAngle[0] = 0x38E3;
+                }
+                if (m->faceAngle[0] < 0) {
+                    m->faceAngle[0] = 0;
+                }
+
+                if (marioObj->oMarioCannonInputYaw > 0x4000) {
+                    marioObj->oMarioCannonInputYaw = 0x4000;
+                }
+                if (marioObj->oMarioCannonInputYaw < -0x4000) {
+                    marioObj->oMarioCannonInputYaw = -0x4000;
+                }
+
+                m->faceAngle[1] = marioObj->oMarioCannonObjectYaw + marioObj->oMarioCannonInputYaw;
+
+                extern struct MarioState gMarioStates[];
+                if (m->input & INPUT_A_PRESSED && m == &gMarioStates[0]) {
+                    m->forwardVel = 100.0f * coss(m->faceAngle[0]);
+
+                    m->vel[1] = 100.0f * sins(m->faceAngle[0]);
+
+                    m->pos[0] += 120.0f * coss(m->faceAngle[0]) * sins(m->faceAngle[1]);
+                    m->pos[1] += 120.0f * sins(m->faceAngle[0]);
+                    m->pos[2] += 120.0f * coss(m->faceAngle[0]) * coss(m->faceAngle[1]);
+
+                    play_sound(SOUND_ACTION_FLYING_FAST, m->marioObj->header.gfx.cameraToObject);
+                    play_sound(SOUND_OBJ_POUNDING_CANNON, m->marioObj->header.gfx.cameraToObject);
+
+                    m->marioObj->header.gfx.node.flags |= GRAPH_RENDER_ACTIVE;
+
+                    set_mario_action(m, ACT_SHOT_FROM_CANNON, 0);
+                    queue_rumble_data_mario(m, 60, 70);
+                    m->usedObj->oAction = 2;
+                    return FALSE;
+                } else {
+                    if (m->faceAngle[0] != startFacePitch || m->faceAngle[1] != startFaceYaw) {
+                        play_sound(SOUND_MOVING_AIM_CANNON, m->marioObj->header.gfx.cameraToObject);
+                        reset_rumble_timers_2(m, 0);
+                    }
+                }
+        }
     }
 
     vec3f_copy(m->marioObj->header.gfx.pos, m->pos);
@@ -767,6 +815,8 @@ s32 act_in_cannon(struct MarioState *m) {
 }
 
 s32 act_tornado_twirling(struct MarioState *m) {
+    if (m->usedObj == NULL) { return FALSE; }
+
     struct Surface *floor;
     Vec3f nextPos;
     f32 sinAngleVel;
@@ -840,9 +890,167 @@ s32 act_tornado_twirling(struct MarioState *m) {
 
     vec3f_copy(m->marioObj->header.gfx.pos, m->pos);
     vec3s_set(m->marioObj->header.gfx.angle, 0, m->faceAngle[1] + m->twirlYaw, 0);
-#ifdef VERSION_SH
-    reset_rumble_timers();
-#endif
+    reset_rumble_timers(m);
+
+    return FALSE;
+}
+
+
+static void bubbled_offset_visual(struct MarioState* m) {
+    // scary 3d trig ahead
+
+    f32 forwardOffset = 25;
+    f32 upOffset = -35;
+
+    // figure out forward vector
+    Vec3f forward = {
+        sins(m->faceAngle[1]) * coss(m->faceAngle[0]),
+        -sins(m->faceAngle[0]),
+        coss(m->faceAngle[1]) * coss(m->faceAngle[0]),
+    };
+    vec3f_normalize(forward);
+
+    // figure out right vector
+    Vec3f globalUp = { 0, 1, 0 };
+    Vec3f right = { 0 };
+    vec3f_cross(right, forward, globalUp);
+    vec3f_normalize(right);
+
+    // figure out up vector
+    Vec3f up = { 0 };
+    vec3f_cross(up, right, forward);
+    vec3f_normalize(up);
+
+    // offset forward direction
+    vec3f_mul(forward, forwardOffset);
+    vec3f_add(m->marioObj->header.gfx.pos, forward);
+
+    // offset up direction
+    vec3f_mul(up, upOffset);
+    vec3f_add(m->marioObj->header.gfx.pos, up);
+
+    // offset global up direction
+    m->marioObj->header.gfx.pos[1] -= upOffset;
+}
+
+s32 act_bubbled(struct MarioState* m) {
+    if (m->playerIndex == 0 && m->area->camera->mode == CAMERA_MODE_WATER_SURFACE) {
+        set_camera_mode(m->area->camera, CAMERA_MODE_FREE_ROAM, 1);
+    }
+    struct MarioState* targetMarioState = nearest_mario_state_to_object(m->marioObj);
+    struct Object* target = targetMarioState->marioObj;
+    s32 angleToPlayer = obj_angle_to_object(m->marioObj, target);
+    s32 pitchToPlayer = obj_pitch_to_object(m->marioObj, target);
+    s32 distanceToPlayer = dist_between_objects(m->marioObj, target);
+
+    // trigger warp if all are bubbled
+    if (m->playerIndex == 0) {
+        u8 allInBubble = TRUE;
+        for (s32 i = 0; i < MAX_PLAYERS; i++) {
+            if (!is_player_active(&gMarioStates[i])) { continue; }
+            if (gMarioStates[i].action != ACT_BUBBLED && gMarioStates[i].health >= 0x100) {
+                allInBubble = FALSE;
+                break;
+            }
+        }
+        if (allInBubble) {
+            level_trigger_warp(m, WARP_OP_DEATH);
+            return set_mario_action(m, ACT_SOFT_BONK, 0);
+        }
+    }
+
+    // create bubble
+    if (m->bubbleObj == NULL && is_player_in_local_area(m)) {
+        m->bubbleObj = spawn_object(m->marioObj, MODEL_BUBBLE_PLAYER, bhvBubblePlayer);
+        if (m->bubbleObj != NULL) {
+            m->bubbleObj->heldByPlayerIndex = m->playerIndex;
+        }
+    }
+
+    // force inactive state
+    if (m->heldObj != NULL) { mario_drop_held_object(m); }
+    m->heldByObj = NULL;
+    m->marioObj->oIntangibleTimer = -1;
+    m->squishTimer = 0;
+    set_mario_animation(m, MARIO_ANIM_SLEEP_IDLE);
+
+    // force inputs
+    f32 oldPitch = m->faceAngle[0];
+    f32 oldYaw   = m->faceAngle[1];
+    m->faceAngle[0] = 0;
+    m->faceAngle[1] = m->intendedYaw;
+    m->forwardVel = m->intendedMag;
+    if (m->input & INPUT_A_DOWN) { m->vel[1] += 3.0f; }
+    if (m->input & INPUT_Z_DOWN) { m->vel[1] -= 3.0f; }
+
+    // set and smooth velocity
+    Vec3f oldVel = { m->vel[0], m->vel[1], m->vel[2] };
+    set_vel_from_pitch_and_yaw(m);
+    for (s32 i = 0; i < 3; i++) {
+        m->vel[i] = (oldVel[i] * 0.9f + m->vel[i] * 0.1f);
+    }
+
+    // enforce minimum y for the level
+    u8 hasMinY = FALSE;
+    f32 minY = 0;
+    get_area_minimum_y(&hasMinY, &minY);
+    if (hasMinY && m->pos[1] < minY) {
+        m->vel[1] = MAX(0, m->vel[1]);
+        m->pos[1] += 25;
+    }
+
+    // move player
+    switch (perform_air_step(m, 0)) {
+        case AIR_STEP_LANDED:
+            m->vel[1] += 10.0f;
+            break;
+
+        case AIR_STEP_HIT_WALL:
+        case AIR_STEP_HIT_LAVA_WALL:
+            m->vel[0] *= -0.99f;
+            m->vel[2] *= -0.99f;
+            break;
+    }
+
+    // always look toward target
+    m->faceAngle[0] = pitchToPlayer - approach_s32((s16)(pitchToPlayer - oldPitch), 0, 0x600, 0x600);
+    m->faceAngle[1] = angleToPlayer - approach_s32((s16)(angleToPlayer - oldYaw  ), 0, 0x600, 0x600);
+    m->marioObj->header.gfx.angle[0] = m->faceAngle[0];
+    m->marioObj->header.gfx.angle[1] = m->faceAngle[1];
+
+    // offset the player model to be in the center of the bubble
+    bubbled_offset_visual(m);
+
+    // make invisible on -1 lives
+    if (m->playerIndex == 0) {
+        if (m->numLives <= -1) {
+            m->marioObj->header.gfx.node.flags |= GRAPH_RENDER_INVISIBLE;
+            level_trigger_warp(m, WARP_OP_DEATH);
+            return set_mario_action(m, ACT_SOFT_BONK, 0);
+        } else {
+            m->marioObj->header.gfx.node.flags &= ~GRAPH_RENDER_INVISIBLE;
+        }
+    }
+
+    if (gLocalBubbleCounter > 0) { gLocalBubbleCounter--; }
+
+    // pop bubble
+    if (m->playerIndex == 0 && distanceToPlayer < 120 && is_player_active(targetMarioState) && m->numLives != -1 && gLocalBubbleCounter == 0) {
+        m->marioObj->activeFlags &= ~ACTIVE_FLAG_MOVE_THROUGH_GRATE;
+        m->hurtCounter = 0;
+        m->healCounter = 31;
+        m->health = 0x100;
+        m->marioObj->oIntangibleTimer = 0;
+        m->peakHeight = m->pos[1];
+        m->vel[0] = 0;
+        m->vel[1] = 0;
+        m->vel[2] = 0;
+        m->marioObj->header.gfx.node.flags &= ~GRAPH_RENDER_INVISIBLE;
+        if (m->playerIndex == 0) {
+            soft_reset_camera(m->area->camera);
+        }
+        return force_idle_state(m);
+    }
 
     return FALSE;
 }
@@ -864,27 +1072,34 @@ s32 mario_execute_automatic_action(struct MarioState *m) {
 
     m->quicksandDepth = 0.0f;
 
-    /* clang-format off */
-    switch (m->action) {
-        case ACT_HOLDING_POLE:           cancel = act_holding_pole(m);           break;
-        case ACT_GRAB_POLE_SLOW:         cancel = act_grab_pole_slow(m);         break;
-        case ACT_GRAB_POLE_FAST:         cancel = act_grab_pole_fast(m);         break;
-        case ACT_CLIMBING_POLE:          cancel = act_climbing_pole(m);          break;
-        case ACT_TOP_OF_POLE_TRANSITION: cancel = act_top_of_pole_transition(m); break;
-        case ACT_TOP_OF_POLE:            cancel = act_top_of_pole(m);            break;
-        case ACT_START_HANGING:          cancel = act_start_hanging(m);          break;
-        case ACT_HANGING:                cancel = act_hanging(m);                break;
-        case ACT_HANG_MOVING:            cancel = act_hang_moving(m);            break;
-        case ACT_LEDGE_GRAB:             cancel = act_ledge_grab(m);             break;
-        case ACT_LEDGE_CLIMB_SLOW_1:     cancel = act_ledge_climb_slow(m);       break;
-        case ACT_LEDGE_CLIMB_SLOW_2:     cancel = act_ledge_climb_slow(m);       break;
-        case ACT_LEDGE_CLIMB_DOWN:       cancel = act_ledge_climb_down(m);       break;
-        case ACT_LEDGE_CLIMB_FAST:       cancel = act_ledge_climb_fast(m);       break;
-        case ACT_GRABBED:                cancel = act_grabbed(m);                break;
-        case ACT_IN_CANNON:              cancel = act_in_cannon(m);              break;
-        case ACT_TORNADO_TWIRLING:       cancel = act_tornado_twirling(m);       break;
+    if (!smlua_call_action_hook(ACTION_HOOK_EVERY_FRAME, m, &cancel)) {
+        /* clang-format off */
+        switch (m->action) {
+            case ACT_HOLDING_POLE:           cancel = act_holding_pole(m);           break;
+            case ACT_GRAB_POLE_SLOW:         cancel = act_grab_pole_slow(m);         break;
+            case ACT_GRAB_POLE_FAST:         cancel = act_grab_pole_fast(m);         break;
+            case ACT_CLIMBING_POLE:          cancel = act_climbing_pole(m);          break;
+            case ACT_TOP_OF_POLE_TRANSITION: cancel = act_top_of_pole_transition(m); break;
+            case ACT_TOP_OF_POLE:            cancel = act_top_of_pole(m);            break;
+            case ACT_START_HANGING:          cancel = act_start_hanging(m);          break;
+            case ACT_HANGING:                cancel = act_hanging(m);                break;
+            case ACT_HANG_MOVING:            cancel = act_hang_moving(m);            break;
+            case ACT_LEDGE_GRAB:             cancel = act_ledge_grab(m);             break;
+            case ACT_LEDGE_CLIMB_SLOW_1:     cancel = act_ledge_climb_slow(m);       break;
+            case ACT_LEDGE_CLIMB_SLOW_2:     cancel = act_ledge_climb_slow(m);       break;
+            case ACT_LEDGE_CLIMB_DOWN:       cancel = act_ledge_climb_down(m);       break;
+            case ACT_LEDGE_CLIMB_FAST:       cancel = act_ledge_climb_fast(m);       break;
+            case ACT_GRABBED:                cancel = act_grabbed(m);                break;
+            case ACT_IN_CANNON:              cancel = act_in_cannon(m);              break;
+            case ACT_TORNADO_TWIRLING:       cancel = act_tornado_twirling(m);       break;
+            case ACT_BUBBLED:                cancel = act_bubbled(m);                break;
+            default:
+                LOG_ERROR("Attempted to execute unimplemented action '%04X'", m->action);
+                set_mario_action(m, ACT_IDLE, 0);
+                return false;
+        }
+        /* clang-format on */
     }
-    /* clang-format on */
 
     return cancel;
 }

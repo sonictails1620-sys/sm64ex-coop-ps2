@@ -1,8 +1,11 @@
 #include <PR/ultratypes.h>
 
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+
 #include "sm64.h"
 #include "area.h"
-#include "audio/data.h"
 #include "audio/external.h"
 #include "behavior_actions.h"
 #include "behavior_data.h"
@@ -32,10 +35,25 @@
 #include "print.h"
 #include "save_file.h"
 #include "sound_init.h"
-#include "thread6.h"
+#include "rumble_init.h"
+#include "obj_behaviors.h"
+#include "hardcoded.h"
+#include "pc/configfile.h"
+#include "pc/cheats.h"
+#include "pc/network/network.h"
+#include "pc/lua/smlua.h"
+#include "pc/network/socket/socket.h"
+#include "pc/logfile.h"
+#ifdef BETTERCAMERA
+#include "bettercamera.h"
+#endif
+
+#define MAX_HANG_PREVENTION 64
 
 u32 unused80339F10;
 s8 filler80339F1C[20];
+u16 gLocalBubbleCounter = 0;
+
 
 /**************************************************
  *                    ANIMATIONS                  *
@@ -47,16 +65,19 @@ s8 filler80339F1C[20];
 s32 is_anim_at_end(struct MarioState *m) {
     struct Object *o = m->marioObj;
 
-    return (o->header.gfx.unk38.animFrame + 1) == o->header.gfx.unk38.curAnim->unk08;
+    if (o->header.gfx.animInfo.curAnim == NULL) { return TRUE; }
+    return (o->header.gfx.animInfo.animFrame + 1) == o->header.gfx.animInfo.curAnim->loopEnd;
 }
 
 /**
  * Checks if Mario's animation has surpassed 2 frames before its end point.
  */
 s32 is_anim_past_end(struct MarioState *m) {
+    if (m == NULL || m->marioObj == NULL) { return 0; }
     struct Object *o = m->marioObj;
 
-    return o->header.gfx.unk38.animFrame >= (o->header.gfx.unk38.curAnim->unk08 - 2);
+    if (o->header.gfx.animInfo.curAnim == NULL) { return 0; }
+    return o->header.gfx.animInfo.animFrame >= (o->header.gfx.animInfo.curAnim->loopEnd - 2);
 }
 
 /**
@@ -71,24 +92,24 @@ s16 set_mario_animation(struct MarioState *m, s32 targetAnimID) {
         targetAnim->index = (void *) VIRTUAL_TO_PHYSICAL((u8 *) targetAnim + (uintptr_t) targetAnim->index);
     }
 
-    if (o->header.gfx.unk38.animID != targetAnimID) {
-        o->header.gfx.unk38.animID = targetAnimID;
-        o->header.gfx.unk38.curAnim = targetAnim;
-        o->header.gfx.unk38.animAccel = 0;
-        o->header.gfx.unk38.animYTrans = m->unkB0;
+    if (o->header.gfx.animInfo.animID != targetAnimID) {
+        o->header.gfx.animInfo.animID = targetAnimID;
+        o->header.gfx.animInfo.curAnim = targetAnim;
+        o->header.gfx.animInfo.animAccel = 0;
+        o->header.gfx.animInfo.animYTrans = m->unkB0;
 
         if (targetAnim->flags & ANIM_FLAG_2) {
-            o->header.gfx.unk38.animFrame = targetAnim->unk04;
+            o->header.gfx.animInfo.animFrame = targetAnim->startFrame;
         } else {
             if (targetAnim->flags & ANIM_FLAG_FORWARD) {
-                o->header.gfx.unk38.animFrame = targetAnim->unk04 + 1;
+                o->header.gfx.animInfo.animFrame = targetAnim->startFrame + 1;
             } else {
-                o->header.gfx.unk38.animFrame = targetAnim->unk04 - 1;
+                o->header.gfx.animInfo.animFrame = targetAnim->startFrame - 1;
             }
         }
     }
 
-    return o->header.gfx.unk38.animFrame;
+    return o->header.gfx.animInfo.animFrame;
 }
 
 /**
@@ -104,44 +125,47 @@ s16 set_mario_anim_with_accel(struct MarioState *m, s32 targetAnimID, s32 accel)
         targetAnim->index = (void *) VIRTUAL_TO_PHYSICAL((u8 *) targetAnim + (uintptr_t) targetAnim->index);
     }
 
-    if (o->header.gfx.unk38.animID != targetAnimID) {
-        o->header.gfx.unk38.animID = targetAnimID;
-        o->header.gfx.unk38.curAnim = targetAnim;
-        o->header.gfx.unk38.animYTrans = m->unkB0;
+    if (o->header.gfx.animInfo.animID != targetAnimID) {
+        o->header.gfx.animInfo.animID = targetAnimID;
+        o->header.gfx.animInfo.curAnim = targetAnim;
+        o->header.gfx.animInfo.animYTrans = m->unkB0;
 
         if (targetAnim->flags & ANIM_FLAG_2) {
-            o->header.gfx.unk38.animFrameAccelAssist = (targetAnim->unk04 << 0x10);
+            o->header.gfx.animInfo.animFrameAccelAssist = (targetAnim->startFrame << 0x10);
         } else {
             if (targetAnim->flags & ANIM_FLAG_FORWARD) {
-                o->header.gfx.unk38.animFrameAccelAssist = (targetAnim->unk04 << 0x10) + accel;
+                o->header.gfx.animInfo.animFrameAccelAssist = (targetAnim->startFrame << 0x10) + accel;
             } else {
-                o->header.gfx.unk38.animFrameAccelAssist = (targetAnim->unk04 << 0x10) - accel;
+                o->header.gfx.animInfo.animFrameAccelAssist = (targetAnim->startFrame << 0x10) - accel;
             }
         }
 
-        o->header.gfx.unk38.animFrame = (o->header.gfx.unk38.animFrameAccelAssist >> 0x10);
+        o->header.gfx.animInfo.animFrame = (o->header.gfx.animInfo.animFrameAccelAssist >> 0x10);
     }
 
-    o->header.gfx.unk38.animAccel = accel;
+    o->header.gfx.animInfo.animAccel = accel;
 
-    return o->header.gfx.unk38.animFrame;
+    return o->header.gfx.animInfo.animFrame;
 }
 
 /**
  * Sets the animation to a specific "next" frame from the frame given.
  */
 void set_anim_to_frame(struct MarioState *m, s16 animFrame) {
-    struct GraphNodeObject_sub *animInfo = &m->marioObj->header.gfx.unk38;
+    if (m == NULL || m->marioObj == NULL) { return; }
+
+    struct AnimInfo *animInfo = &m->marioObj->header.gfx.animInfo;
     struct Animation *curAnim = animInfo->curAnim;
+    if (animInfo == NULL) { return; }
 
     if (animInfo->animAccel) {
-        if (curAnim->flags & ANIM_FLAG_FORWARD) {
+        if (curAnim != NULL && curAnim->flags & ANIM_FLAG_FORWARD) {
             animInfo->animFrameAccelAssist = (animFrame << 0x10) + animInfo->animAccel;
         } else {
             animInfo->animFrameAccelAssist = (animFrame << 0x10) - animInfo->animAccel;
         }
     } else {
-        if (curAnim->flags & ANIM_FLAG_FORWARD) {
+        if (curAnim != NULL && curAnim->flags & ANIM_FLAG_FORWARD) {
             animInfo->animFrame = animFrame + 1;
         } else {
             animInfo->animFrame = animFrame - 1;
@@ -152,7 +176,7 @@ void set_anim_to_frame(struct MarioState *m, s16 animFrame) {
 s32 is_anim_past_frame(struct MarioState *m, s16 animFrame) {
     s32 isPastFrame;
     s32 acceleratedFrame = animFrame << 0x10;
-    struct GraphNodeObject_sub *animInfo = &m->marioObj->header.gfx.unk38;
+    struct AnimInfo *animInfo = &m->marioObj->header.gfx.animInfo;
     struct Animation *curAnim = animInfo->curAnim;
 
     if (animInfo->animAccel) {
@@ -184,8 +208,9 @@ s16 find_mario_anim_flags_and_translation(struct Object *obj, s32 yaw, Vec3s tra
     f32 dx;
     f32 dz;
 
-    struct Animation *curAnim = (void *) obj->header.gfx.unk38.curAnim;
-    s16 animFrame = geo_update_animation_frame(&obj->header.gfx.unk38, NULL);
+    struct Animation *curAnim = (void *) obj->header.gfx.animInfo.curAnim;
+    if (curAnim == NULL) { return 0; }
+    s16 animFrame = geo_update_animation_frame(&obj->header.gfx.animInfo, NULL);
     u16 *animIndex = segmented_to_virtual((void *) curAnim->index);
     s16 *animValues = segmented_to_virtual((void *) curAnim->values);
 
@@ -225,7 +250,7 @@ void update_mario_pos_for_anim(struct MarioState *m) {
  * Finds the vertical translation from Mario's animation.
  */
 s16 return_mario_anim_y_translation(struct MarioState *m) {
-    Vec3s translation;
+    Vec3s translation = { 0 };
     find_mario_anim_flags_and_translation(m->marioObj, 0, translation);
 
     return translation[1];
@@ -239,7 +264,7 @@ s16 return_mario_anim_y_translation(struct MarioState *m) {
  * Plays a sound if if Mario doesn't have the flag being checked.
  */
 void play_sound_if_no_flag(struct MarioState *m, u32 soundBits, u32 flags) {
-    if ((m->flags & flags) == 0) {
+    if (!(m->flags & flags)) {
         play_sound(soundBits, m->marioObj->header.gfx.cameraToObject);
         m->flags |= flags;
     }
@@ -252,16 +277,13 @@ void play_mario_jump_sound(struct MarioState *m) {
     if (!(m->flags & MARIO_MARIO_SOUND_PLAYED)) {
 #ifndef VERSION_JP
         if (m->action == ACT_TRIPLE_JUMP) {
-            play_sound(SOUND_MARIO_YAHOO_WAHA_YIPPEE + ((gAudioRandom % 5) << 16),
-                       m->marioObj->header.gfx.cameraToObject);
+            play_character_sound_offset(m, CHAR_SOUND_YAHOO_WAHA_YIPPEE, ((gAudioRandom % 5) << 16));
         } else {
 #endif
-            play_sound(SOUND_MARIO_YAH_WAH_HOO + ((gAudioRandom % 3) << 16),
-                       m->marioObj->header.gfx.cameraToObject);
+            play_character_sound_offset(m, CHAR_SOUND_YAH_WAH_HOO, ((gAudioRandom % 3) << 16));
 #ifndef VERSION_JP
         }
 #endif
-
         m->flags |= MARIO_MARIO_SOUND_PLAYED;
     }
 }
@@ -271,7 +293,7 @@ void play_mario_jump_sound(struct MarioState *m) {
  */
 void adjust_sound_for_speed(struct MarioState *m) {
     s32 absForwardVel = (m->forwardVel > 0.0f) ? m->forwardVel : -m->forwardVel;
-    func_80320A4C(1, (absForwardVel > 100) ? 100 : absForwardVel);
+    set_sound_moving_speed(SOUND_BANK_MOVING, (absForwardVel > 100) ? 100 : absForwardVel);
 }
 
 /**
@@ -280,20 +302,24 @@ void adjust_sound_for_speed(struct MarioState *m) {
 void play_sound_and_spawn_particles(struct MarioState *m, u32 soundBits, u32 waveParticleType) {
     if (m->terrainSoundAddend == (SOUND_TERRAIN_WATER << 16)) {
         if (waveParticleType != 0) {
-            m->particleFlags |= PARTICLE_SHALLOW_WATER_SPLASH;
+            set_mario_particle_flags(m, PARTICLE_SHALLOW_WATER_SPLASH, FALSE);
         } else {
-            m->particleFlags |= PARTICLE_SHALLOW_WATER_WAVE;
+            set_mario_particle_flags(m, PARTICLE_SHALLOW_WATER_WAVE, FALSE);
         }
     } else {
         if (m->terrainSoundAddend == (SOUND_TERRAIN_SAND << 16)) {
-            m->particleFlags |= PARTICLE_DIRT;
+            set_mario_particle_flags(m, PARTICLE_DIRT, FALSE);
         } else if (m->terrainSoundAddend == (SOUND_TERRAIN_SNOW << 16)) {
-            m->particleFlags |= PARTICLE_SNOW;
+            set_mario_particle_flags(m, PARTICLE_SNOW, FALSE);
         }
     }
 
-    if ((m->flags & MARIO_METAL_CAP) || soundBits == SOUND_ACTION_UNSTUCK_FROM_GROUND
-        || soundBits == SOUND_MARIO_PUNCH_HOO) {
+    if (soundBits == CHAR_SOUND_PUNCH_HOO) {
+        play_character_sound(m, CHAR_SOUND_PUNCH_HOO);
+        return;
+    }
+
+    if ((m->flags & MARIO_METAL_CAP) || soundBits == SOUND_ACTION_UNSTUCK_FROM_GROUND) {
         play_sound(soundBits, m->marioObj->header.gfx.cameraToObject);
     } else {
         play_sound(m->terrainSoundAddend + soundBits, m->marioObj->header.gfx.cameraToObject);
@@ -304,7 +330,7 @@ void play_sound_and_spawn_particles(struct MarioState *m, u32 soundBits, u32 wav
  * Plays an environmental sound if one has not been played since the last action change.
  */
 void play_mario_action_sound(struct MarioState *m, u32 soundBits, u32 waveParticleType) {
-    if ((m->flags & MARIO_ACTION_SOUND_PLAYED) == 0) {
+    if (!(m->flags & MARIO_ACTION_SOUND_PLAYED)) {
         play_sound_and_spawn_particles(m, soundBits, waveParticleType);
         m->flags |= MARIO_ACTION_SOUND_PLAYED;
     }
@@ -324,8 +350,8 @@ void play_mario_landing_sound(struct MarioState *m, u32 soundBits) {
  * played once per action.
  */
 void play_mario_landing_sound_once(struct MarioState *m, u32 soundBits) {
-    play_mario_action_sound(m, (m->flags & MARIO_METAL_CAP) ? SOUND_ACTION_METAL_LANDING : soundBits,
-                            1);
+    play_mario_action_sound(
+        m, (m->flags & MARIO_METAL_CAP) ? SOUND_ACTION_METAL_LANDING : soundBits, 1);
 }
 
 /**
@@ -351,9 +377,8 @@ void play_mario_heavy_landing_sound_once(struct MarioState *m, u32 soundBits) {
  */
 void play_mario_sound(struct MarioState *m, s32 actionSound, s32 marioSound) {
     if (actionSound == SOUND_ACTION_TERRAIN_JUMP) {
-        play_mario_action_sound(
-                m, (m->flags & MARIO_METAL_CAP) ? (s32)SOUND_ACTION_METAL_JUMP
-                                                : (s32)SOUND_ACTION_TERRAIN_JUMP, 1);
+        play_mario_action_sound(m, (m->flags & MARIO_METAL_CAP) ? (s32) SOUND_ACTION_METAL_JUMP
+                                                                : (s32) SOUND_ACTION_TERRAIN_JUMP, 1);
     } else {
         play_sound_if_no_flag(m, actionSound, MARIO_ACTION_SOUND_PLAYED);
     }
@@ -363,13 +388,58 @@ void play_mario_sound(struct MarioState *m, s32 actionSound, s32 marioSound) {
     }
 
     if (marioSound != -1) {
-        play_sound_if_no_flag(m, marioSound, MARIO_MARIO_SOUND_PLAYED);
+        play_character_sound_if_no_flag(m, marioSound, MARIO_MARIO_SOUND_PLAYED);
     }
 }
 
 /**************************************************
  *                     ACTIONS                    *
  **************************************************/
+
+bool mario_can_bubble(struct MarioState* m) {
+    if (!gServerSettings.bubbleDeath) { return false; }
+    if (m->playerIndex != 0) { return false; }
+    if (m->action == ACT_BUBBLED) { return false; }
+
+    u8 allInBubble = TRUE;
+    for (s32 i = 1; i < MAX_PLAYERS; i++) {
+        if (!is_player_active(&gMarioStates[i])) { continue; }
+        if (gMarioStates[i].action != ACT_BUBBLED && gMarioStates[i].health >= 0x100) {
+            allInBubble = FALSE;
+            break;
+        }
+    }
+    if (allInBubble) { return false; }
+    return true;
+}
+
+void mario_set_bubbled(struct MarioState* m) {
+    if (m->playerIndex != 0) { return; }
+    if (m->action == ACT_BUBBLED) { return; }
+
+    gLocalBubbleCounter = 20;
+
+    set_mario_action(m, ACT_BUBBLED, 0);
+    if (m->numLives != -1) {
+        m->numLives--;
+        if (gServerSettings.shareLives) {
+            network_send_death();
+        }
+    }
+    m->healCounter = 0;
+    m->hurtCounter = 31;
+    gCamera->cutscene = 0;
+    m->statusForCamera->action = m->action;
+    m->statusForCamera->cameraEvent = 0;
+    m->marioObj->activeFlags |= ACTIVE_FLAG_MOVE_THROUGH_GRATE;
+
+    extern s16 gCutsceneTimer;
+    gCutsceneTimer = 0;
+
+    if (m->playerIndex == 0) {
+        soft_reset_camera(m->area->camera);
+    }
+}
 
 /**
  * Sets Mario's other velocities from his forward speed.
@@ -399,7 +469,7 @@ s32 mario_get_floor_class(struct MarioState *m) {
         floorClass = SURFACE_CLASS_DEFAULT;
     }
 
-    if (m->floor) {
+    if (m->floor != NULL) {
         switch (m->floor->type) {
             case SURFACE_NOT_SLIPPERY:
             case SURFACE_HARD_NOT_SLIPPERY:
@@ -465,7 +535,7 @@ u32 mario_get_terrain_sound_addend(struct MarioState *m) {
     s32 ret = SOUND_TERRAIN_DEFAULT << 16;
     s32 floorType;
 
-    if (m->floor) {
+    if (m->floor != NULL) {
         floorType = m->floor->type;
 
         if ((gCurrLevelNum != LEVEL_LLL) && (m->floorHeight < (m->waterLevel - 10))) {
@@ -534,14 +604,32 @@ struct Surface *resolve_and_return_wall_collisions(Vec3f pos, f32 offset, f32 ra
     if (find_wall_collisions(&collisionData)) {
         wall = collisionData.walls[collisionData.numWalls - 1];
     }
-
+    
+    // I'm not sure if this code is actually ever used or not.
     pos[0] = collisionData.x;
     pos[1] = collisionData.y;
     pos[2] = collisionData.z;
 
-    // This only returns the most recent wall and can also return NULL
-    // there are no wall collisions.
     return wall;
+}
+
+/**
+ * Collides with walls and returns the wall collision data.
+ */
+void resolve_and_return_wall_collisions_data(Vec3f pos, f32 offset, f32 radius, struct WallCollisionData* collisionData) {
+    if (!collisionData || !pos) { return; }
+
+    collisionData->x = pos[0];
+    collisionData->y = pos[1];
+    collisionData->z = pos[2];
+    collisionData->radius = radius;
+    collisionData->offsetY = offset;
+
+    find_wall_collisions(collisionData);
+
+    pos[0] = collisionData->x;
+    pos[1] = collisionData->y;
+    pos[2] = collisionData->z;
 }
 
 /**
@@ -551,6 +639,20 @@ f32 vec3f_find_ceil(Vec3f pos, f32 height, struct Surface **ceil) {
     UNUSED f32 unused;
 
     return find_ceil(pos[0], height + 80.0f, pos[2], ceil);
+}
+
+/**
+ * Finds the ceiling from a vec3f horizontally and a height (with 80 vertical buffer).
+ * Prevents exposed ceiling bug
+ */
+// Prevent exposed ceilings
+f32 vec3f_mario_ceil(Vec3f pos, f32 height, struct Surface **ceil) {
+    if (gLevelValues.fixCollisionBugs) {
+        height = MAX(height + 80.0f, pos[1] - 2);
+        return find_ceil(pos[0], height, pos[2], ceil);
+    } else {
+        return vec3f_find_ceil(pos, height, ceil);
+    }
 }
 
 /**
@@ -610,26 +712,25 @@ s32 mario_floor_is_slope(struct MarioState *m) {
     f32 normY;
 
     if ((m->area->terrainType & TERRAIN_MASK) == TERRAIN_SLIDE
-        && m->floor->normal.y < 0.9998477f //~cos(1 deg)
-    ) {
+        && m->floor->normal.y < 0.9998477f) { // ~cos(1 deg)
         return TRUE;
     }
 
     switch (mario_get_floor_class(m)) {
         case SURFACE_VERY_SLIPPERY:
-            normY = 0.9961947f; //~cos(5 deg)
+            normY = 0.9961947f; // ~cos(5 deg)
             break;
 
         case SURFACE_SLIPPERY:
-            normY = 0.9848077f; //~cos(10 deg)
+            normY = 0.9848077f; // ~cos(10 deg)
             break;
 
         default:
-            normY = 0.9659258f; //~cos(15 deg)
+            normY = 0.9659258f; // ~cos(15 deg)
             break;
 
         case SURFACE_NOT_SLIPPERY:
-            normY = 0.9396926f; //~cos(20 deg)
+            normY = 0.9396926f; // ~cos(20 deg)
             break;
     }
 
@@ -650,19 +751,19 @@ s32 mario_floor_is_steep(struct MarioState *m) {
     if (!mario_facing_downhill(m, FALSE)) {
         switch (mario_get_floor_class(m)) {
             case SURFACE_VERY_SLIPPERY:
-                normY = 0.9659258f; //~cos(15 deg)
+                normY = 0.9659258f; // ~cos(15 deg)
                 break;
 
             case SURFACE_SLIPPERY:
-                normY = 0.9396926f; //~cos(20 deg)
+                normY = 0.9396926f; // ~cos(20 deg)
                 break;
 
             default:
-                normY = 0.8660254f; //~cos(30 deg)
+                normY = 0.8660254f; // ~cos(30 deg)
                 break;
 
             case SURFACE_NOT_SLIPPERY:
-                normY = 0.8660254f; //~cos(30 deg)
+                normY = 0.8660254f; // ~cos(30 deg)
                 break;
         }
 
@@ -720,21 +821,30 @@ s16 find_floor_slope(struct MarioState *m, s16 yawOffset) {
  * Adjusts Mario's camera and sound based on his action status.
  */
 void update_mario_sound_and_camera(struct MarioState *m) {
+    // only update for local player
+    if (m != &gMarioStates[0]) { return; }
+
     u32 action = m->action;
     s32 camPreset = m->area->camera->mode;
 
     if (action == ACT_FIRST_PERSON) {
-        raise_background_noise(2);
-        gCameraMovementFlags &= ~CAM_MOVE_C_UP_MODE;
-        // Go back to the last camera mode
-        set_camera_mode(m->area->camera, -1, 1);
+        if (m->playerIndex == 0) {
+            raise_background_noise(2);
+            gCameraMovementFlags &= ~CAM_MOVE_C_UP_MODE;
+            // Go back to the last camera mode
+            set_camera_mode(m->area->camera, -1, 1);
+        }
     } else if (action == ACT_SLEEPING) {
-        raise_background_noise(2);
+        if (m->playerIndex == 0) {
+            raise_background_noise(2);
+        }
     }
 
-    if (!(action & (ACT_FLAG_SWIMMING | ACT_FLAG_METAL_WATER))) {
-        if (camPreset == CAMERA_MODE_BEHIND_MARIO || camPreset == CAMERA_MODE_WATER_SURFACE) {
-            set_camera_mode(m->area->camera, m->area->camera->defMode, 1);
+    if (m->playerIndex == 0) {
+        if (!(action & (ACT_FLAG_SWIMMING | ACT_FLAG_METAL_WATER))) {
+            if (camPreset == CAMERA_MODE_BEHIND_MARIO || camPreset == CAMERA_MODE_WATER_SURFACE) {
+                set_camera_mode(m->area->camera, m->area->camera->defMode, 1);
+            }
         }
     }
 }
@@ -764,7 +874,7 @@ void set_steep_jump_action(struct MarioState *m) {
 /**
  * Sets Mario's vertical speed from his forward speed.
  */
-static void set_mario_y_vel_based_on_fspeed(struct MarioState *m, f32 initialVelY, f32 multiplier) {
+void set_mario_y_vel_based_on_fspeed(struct MarioState *m, f32 initialVelY, f32 multiplier) {
     // get_additive_y_vel_for_jumps is always 0 and a stubbed function.
     // It was likely trampoline related based on code location.
     m->vel[1] = initialVelY + get_additive_y_vel_for_jumps() + m->forwardVel * multiplier;
@@ -780,10 +890,9 @@ static void set_mario_y_vel_based_on_fspeed(struct MarioState *m, f32 initialVel
 static u32 set_mario_action_airborne(struct MarioState *m, u32 action, u32 actionArg) {
     f32 fowardVel;
 
-    if (m->squishTimer != 0 || m->quicksandDepth >= 1.0f) {
-        if (action == ACT_DOUBLE_JUMP || action == ACT_TWIRLING) {
-            action = ACT_JUMP;
-        }
+    if ((m->squishTimer != 0 || m->quicksandDepth >= 1.0f)
+        && (action == ACT_DOUBLE_JUMP || action == ACT_TWIRLING)) {
+        action = ACT_JUMP;
     }
 
     switch (action) {
@@ -793,7 +902,7 @@ static u32 set_mario_action_airborne(struct MarioState *m, u32 action, u32 actio
             break;
 
         case ACT_BACKFLIP:
-            m->marioObj->header.gfx.unk38.animID = -1;
+            m->marioObj->header.gfx.animInfo.animID = -1;
             m->forwardVel = -16.0f;
             set_mario_y_vel_based_on_fspeed(m, 62.0f, 0.0f);
             break;
@@ -825,7 +934,7 @@ static u32 set_mario_action_airborne(struct MarioState *m, u32 action, u32 actio
 
         case ACT_JUMP:
         case ACT_HOLD_JUMP:
-            m->marioObj->header.gfx.unk38.animID = -1;
+            m->marioObj->header.gfx.animInfo.animID = -1;
             set_mario_y_vel_based_on_fspeed(m, 42.0f, 0.25f);
             m->forwardVel *= 0.8f;
             break;
@@ -846,7 +955,7 @@ static u32 set_mario_action_airborne(struct MarioState *m, u32 action, u32 actio
             break;
 
         case ACT_STEEP_JUMP:
-            m->marioObj->header.gfx.unk38.animID = -1;
+            m->marioObj->header.gfx.animInfo.animID = -1;
             set_mario_y_vel_based_on_fspeed(m, 42.0f, 0.25f);
             m->faceAngle[0] = -0x2000;
             break;
@@ -866,7 +975,7 @@ static u32 set_mario_action_airborne(struct MarioState *m, u32 action, u32 actio
             break;
 
         case ACT_LONG_JUMP:
-            m->marioObj->header.gfx.unk38.animID = -1;
+            m->marioObj->header.gfx.animInfo.animID = -1;
             set_mario_y_vel_based_on_fspeed(m, 30.0f, 0.0f);
             m->marioObj->oMarioLongJumpIsSlow = m->forwardVel > 16.0f ? FALSE : TRUE;
 
@@ -1013,6 +1122,8 @@ u32 set_mario_action(struct MarioState *m, u32 action, u32 actionArg) {
     m->actionArg = actionArg;
     m->actionState = 0;
     m->actionTimer = 0;
+
+    smlua_call_event_hooks_mario_param(HOOK_ON_SET_MARIO_ACTION, m);
 
     return TRUE;
 }
@@ -1161,7 +1272,9 @@ s32 check_common_hold_action_exits(struct MarioState *m) {
  * Transitions Mario from a submerged action to a walking action.
  */
 s32 transition_submerged_to_walking(struct MarioState *m) {
-    set_camera_mode(m->area->camera, m->area->camera->defMode, 1);
+    if (m->playerIndex == 0) {
+        set_camera_mode(m->area->camera, m->area->camera->defMode, 1);
+    }
 
     vec3s_set(m->angleVel, 0, 0, 0);
 
@@ -1177,6 +1290,9 @@ s32 transition_submerged_to_walking(struct MarioState *m) {
  * non-submerged action. This also applies the water surface camera preset.
  */
 s32 set_water_plunge_action(struct MarioState *m) {
+    if (m->action == ACT_BUBBLED) { return FALSE; }
+    if (m->action == ACT_IN_CANNON) { return FALSE; }
+
     m->forwardVel = m->forwardVel / 4.0f;
     m->vel[1] = m->vel[1] / 2.0f;
 
@@ -1186,11 +1302,11 @@ s32 set_water_plunge_action(struct MarioState *m) {
 
     vec3s_set(m->angleVel, 0, 0, 0);
 
-    if ((m->action & ACT_FLAG_DIVING) == 0) {
+    if (!(m->action & ACT_FLAG_DIVING)) {
         m->faceAngle[0] = 0;
     }
 
-    if (m->area->camera->mode != CAMERA_MODE_WATER_SURFACE) {
+    if (m->playerIndex == 0 && m->area->camera->mode != CAMERA_MODE_WATER_SURFACE) {
         set_camera_mode(m->area->camera, CAMERA_MODE_WATER_SURFACE, 1);
     }
 
@@ -1210,6 +1326,7 @@ u8 sSquishScaleOverTime[16] = { 0x46, 0x32, 0x32, 0x3C, 0x46, 0x50, 0x50, 0x3C,
 void squish_mario_model(struct MarioState *m) {
     if (m->squishTimer != 0xFF) {
         // If no longer squished, scale back to default.
+        // Also handles the Tiny Mario and Huge Mario cheats.
         if (m->squishTimer == 0) {
             vec3f_set(m->marioObj->header.gfx.scale, 1.0f, 1.0f, 1.0f);
         }
@@ -1256,6 +1373,9 @@ void debug_print_speed_action_normal(struct MarioState *m) {
  * Update the button inputs for Mario.
  */
 void update_mario_button_inputs(struct MarioState *m) {
+    // don't update remote inputs
+    if (m->playerIndex != 0) { return; }
+
     if (m->controller->buttonPressed & A_BUTTON) {
         m->input |= INPUT_A_PRESSED;
     }
@@ -1287,7 +1407,7 @@ void update_mario_button_inputs(struct MarioState *m) {
 
     if (m->input & INPUT_B_PRESSED) {
         m->framesSinceB = 0;
-    } else if (m->framesSinceB < 0xff) {
+    } else if (m->framesSinceB < 0xFF) {
         m->framesSinceB += 1;
     }
 }
@@ -1305,8 +1425,18 @@ void update_mario_joystick_inputs(struct MarioState *m) {
         m->intendedMag = mag / 8.0f;
     }
 
+    // don't update remote inputs past this point
+    if ((sCurrPlayMode == PLAY_MODE_PAUSED) || m->playerIndex != 0) { return; }
+
     if (m->intendedMag > 0.0f) {
+#ifndef BETTERCAMERA
         m->intendedYaw = atan2s(-controller->stickY, controller->stickX) + m->area->camera->yaw;
+#else
+        if (gLakituState.mode != CAMERA_MODE_NEWCAM)
+            m->intendedYaw = atan2s(-controller->stickY, controller->stickX) + m->area->camera->yaw;
+        else
+            m->intendedYaw = atan2s(-controller->stickY, controller->stickX)-newcam_yaw+0x4000;
+#endif
         m->input |= INPUT_NONZERO_ANALOG;
     } else {
         m->intendedYaw = m->faceAngle[1];
@@ -1317,6 +1447,9 @@ void update_mario_joystick_inputs(struct MarioState *m) {
  * Resolves wall collisions, and updates a variety of inputs.
  */
 void update_mario_geometry_inputs(struct MarioState *m) {
+    u8 copiedPlayer = FALSE;
+copyPlayerGoto:;
+
     f32 gasLevel;
     f32 ceilToFloorDist;
 
@@ -1334,11 +1467,11 @@ void update_mario_geometry_inputs(struct MarioState *m) {
         m->floorHeight = find_floor(m->pos[0], m->pos[1], m->pos[2], &m->floor);
     }
 
-    m->ceilHeight = vec3f_find_ceil(&m->pos[0], m->floorHeight, &m->ceil);
+    m->ceilHeight = vec3f_mario_ceil(&m->pos[0], m->floorHeight, &m->ceil);
     gasLevel = find_poison_gas_level(m->pos[0], m->pos[2]);
     m->waterLevel = find_water_level(m->pos[0], m->pos[2]);
 
-    if (m->floor) {
+    if (m->floor != NULL) {
         m->floorAngle = atan2s(m->floor->normal.z, m->floor->normal.x);
         m->terrainSoundAddend = mario_get_terrain_sound_addend(m);
 
@@ -1368,6 +1501,19 @@ void update_mario_geometry_inputs(struct MarioState *m) {
         }
 
     } else {
+        if (!copiedPlayer) {
+            // try to prevent OOB by copying position of other player
+            struct Surface* floor2 = NULL;
+            for (s32 i = 0; i < MAX_PLAYERS; i++) {
+                struct MarioState* m2 = &gMarioStates[i];
+                if (m == m2) { continue; }
+                find_floor(m2->pos[0], m2->pos[1], m2->pos[2], &floor2);
+                if (floor2 == NULL) { continue; }
+                vec3f_copy(m->pos, m2->pos);
+                copiedPlayer = TRUE;
+                goto copyPlayerGoto;
+            }
+        }
         level_trigger_warp(m, WARP_OP_DEATH);
     }
 }
@@ -1376,32 +1522,68 @@ void update_mario_geometry_inputs(struct MarioState *m) {
  * Handles Mario's input flags as well as a couple timers.
  */
 void update_mario_inputs(struct MarioState *m) {
-    m->particleFlags = 0;
-    m->input = 0;
+    if (m->playerIndex == 0) { m->input = 0; }
+
+    u8 localIsPaused = (m->playerIndex == 0) && (sCurrPlayMode == PLAY_MODE_PAUSED || m->freeze > 0);
+
     m->collidedObjInteractTypes = m->marioObj->collidedObjInteractTypes;
     m->flags &= 0xFFFFFF;
 
     update_mario_button_inputs(m);
     update_mario_joystick_inputs(m);
+
+    // prevent any inputs when paused
+    if ((m->playerIndex == 0) && (sCurrPlayMode == PLAY_MODE_PAUSED || m->freeze > 0)) {
+        m->input = 0;
+        m->intendedMag = 0;
+    }
+
     update_mario_geometry_inputs(m);
 
     debug_print_speed_action_normal(m);
 
-    if (gCameraMovementFlags & CAM_MOVE_C_UP_MODE) {
-        if (m->action & ACT_FLAG_ALLOW_FIRST_PERSON) {
-            m->input |= INPUT_FIRST_PERSON;
-        } else {
-            gCameraMovementFlags &= ~CAM_MOVE_C_UP_MODE;
+    if (Cheats.enabled && Cheats.moonJump && m->controller->buttonDown & L_TRIG) {
+        m->faceAngle[1] = m->intendedYaw - approach_s32((s16)(m->intendedYaw - m->faceAngle[1]), 0, 0x800, 0x800);
+        m->vel[1] = 30;
+    }
+
+    /* Developer stuff */
+#ifdef DEVELOPMENT
+    if (gNetworkSystem == &gNetworkSystemSocket) {
+        if (m->playerIndex == 0) {
+            if (m->action != ACT_DEBUG_FREE_MOVE && m->controller->buttonPressed & L_TRIG && m->controller->buttonDown & Z_TRIG) {
+                set_mario_action(m, ACT_DEBUG_FREE_MOVE, 0);
+                m->marioObj->oTimer = 0;
+            }
         }
     }
+#endif
+    /* End of developer stuff */
 
-    if (!(m->input & (INPUT_NONZERO_ANALOG | INPUT_A_PRESSED))) {
-        m->input |= INPUT_UNKNOWN_5;
+    if ((m->action == ACT_END_PEACH_CUTSCENE || m->action == ACT_CREDITS_CUTSCENE) && m->controller->buttonPressed & START_BUTTON) {
+        lvl_skip_credits();
     }
 
-    if (m->marioObj->oInteractStatus
-        & (INT_STATUS_HOOT_GRABBED_BY_MARIO | INT_STATUS_MARIO_UNK1 | INT_STATUS_MARIO_UNK4)) {
-        m->input |= INPUT_UNKNOWN_10;
+    if (m->playerIndex == 0) {
+        if (!localIsPaused && gCameraMovementFlags & CAM_MOVE_C_UP_MODE) {
+            if (m->action & ACT_FLAG_ALLOW_FIRST_PERSON) {
+                m->input |= INPUT_FIRST_PERSON;
+            } else {
+                gCameraMovementFlags &= ~CAM_MOVE_C_UP_MODE;
+            }
+        }
+
+        if (!(m->input & (INPUT_NONZERO_ANALOG | INPUT_A_PRESSED))) {
+            m->input |= INPUT_ZERO_MOVEMENT;
+        }
+
+        if (m->marioObj->oInteractStatus
+            & (INT_STATUS_HOOT_GRABBED_BY_MARIO | INT_STATUS_MARIO_UNK1 | INT_STATUS_HIT_BY_SHOCKWAVE)) {
+            m->input |= INPUT_UNKNOWN_10;
+        }
+        if (m->heldObj != NULL) {
+            m->heldObj->heldByPlayerIndex = 0;
+        }
     }
 
     // This function is located near other unused trampoline functions,
@@ -1428,24 +1610,24 @@ void set_submerged_cam_preset_and_spawn_bubbles(struct MarioState *m) {
         heightBelowWater = (f32)(m->waterLevel - 80) - m->pos[1];
         camPreset = m->area->camera->mode;
 
-        if ((m->action & ACT_FLAG_METAL_WATER)) {
-            if (camPreset != CAMERA_MODE_CLOSE) {
+        if (m->action & ACT_FLAG_METAL_WATER) {
+            if (m->playerIndex == 0 && camPreset != CAMERA_MODE_CLOSE) {
                 set_camera_mode(m->area->camera, CAMERA_MODE_CLOSE, 1);
             }
         } else {
-            if ((heightBelowWater > 800.0f) && (camPreset != CAMERA_MODE_BEHIND_MARIO)) {
+            if (m->playerIndex == 0 && (heightBelowWater > 800.0f) && (camPreset != CAMERA_MODE_BEHIND_MARIO)) {
                 set_camera_mode(m->area->camera, CAMERA_MODE_BEHIND_MARIO, 1);
             }
 
-            if ((heightBelowWater < 400.0f) && (camPreset != CAMERA_MODE_WATER_SURFACE)) {
+            if (m->playerIndex == 0 && (heightBelowWater < 400.0f) && (camPreset != CAMERA_MODE_WATER_SURFACE)) {
                 set_camera_mode(m->area->camera, CAMERA_MODE_WATER_SURFACE, 1);
             }
 
             // As long as Mario isn't drowning or at the top
             // of the water with his head out, spawn bubbles.
-            if ((m->action & ACT_FLAG_INTANGIBLE) == 0) {
+            if (!(m->action & ACT_FLAG_INTANGIBLE)) {
                 if ((m->pos[1] < (f32)(m->waterLevel - 160)) || (m->faceAngle[0] < -0x800)) {
-                    m->particleFlags |= PARTICLE_BUBBLE;
+                    set_mario_particle_flags(m, PARTICLE_BUBBLE, FALSE);
                 }
             }
         }
@@ -1461,12 +1643,12 @@ void update_mario_health(struct MarioState *m) {
     if (m->health >= 0x100) {
         // When already healing or hurting Mario, Mario's HP is not changed any more here.
         if (((u32) m->healCounter | (u32) m->hurtCounter) == 0) {
-            if ((m->input & INPUT_IN_POISON_GAS) && ((m->action & ACT_FLAG_INTANGIBLE) == 0)) {
-                if (((m->flags & MARIO_METAL_CAP) == 0) && (gDebugLevelSelect == 0)) {
+            if ((m->input & INPUT_IN_POISON_GAS) && !(m->action & ACT_FLAG_INTANGIBLE)) {
+                if (!(m->flags & MARIO_METAL_CAP) && !gDebugLevelSelect) {
                     m->health -= 4;
                 }
             } else {
-                if ((m->action & ACT_FLAG_SWIMMING) && ((m->action & ACT_FLAG_INTANGIBLE) == 0)) {
+                if ((m->action & ACT_FLAG_SWIMMING) && !(m->action & ACT_FLAG_INTANGIBLE)) {
                     terrainIsSnow = (m->area->terrainType & TERRAIN_MASK) == TERRAIN_SNOW;
 
                     // When Mario is near the water surface, recover health (unless in snow),
@@ -1474,7 +1656,7 @@ void update_mario_health(struct MarioState *m) {
                     // If using the debug level select, do not lose any HP to water.
                     if ((m->pos[1] >= (m->waterLevel - 140)) && !terrainIsSnow) {
                         m->health += 0x1A;
-                    } else if (gDebugLevelSelect == 0) {
+                    } else if (!gDebugLevelSelect) {
                         m->health -= (terrainIsSnow ? 3 : 1);
                     }
                 }
@@ -1490,26 +1672,32 @@ void update_mario_health(struct MarioState *m) {
             m->hurtCounter--;
         }
 
-        if (m->health >= 0x881) {
+        if (m->health > 0x880) {
             m->health = 0x880;
         }
         if (m->health < 0x100) {
-            m->health = 0xFF;
+            if (m != &gMarioStates[0]) {
+                // never kill remote marios
+                m->health = 0x100;
+            } else {
+                m->health = 0xFF;
+            }
         }
 
-        // Play a noise to alert the player when Mario is close to drowning.
-        if (((m->action & ACT_GROUP_MASK) == ACT_GROUP_SUBMERGED) && (m->health < 0x300)) {
-            play_sound(SOUND_MOVING_ALMOST_DROWNING, gDefaultSoundArgs);
-#ifdef VERSION_SH
-            if (!gRumblePakTimer) {
-                gRumblePakTimer = 36;
-                if (is_rumble_finished_and_queue_empty()) {
-                    queue_rumble_data(3, 30);
+        if (m->playerIndex == 0) {
+            // Play a noise to alert the player when Mario is close to drowning.
+            if (((m->action & ACT_GROUP_MASK) == ACT_GROUP_SUBMERGED) && (m->health < 0x300)) {
+                play_sound(SOUND_MOVING_ALMOST_DROWNING, gGlobalSoundSource);
+                if (!gRumblePakTimer) {
+                    gRumblePakTimer = 36;
+                    if (is_rumble_finished_and_queue_empty()) {
+                        queue_rumble_data_mario(m, 3, 30);
+                    }
                 }
             }
-        } else {
-            gRumblePakTimer = 0;
-#endif
+            else {
+                gRumblePakTimer = 0;
+            }
         }
     }
 }
@@ -1523,7 +1711,7 @@ void update_mario_info_for_cam(struct MarioState *m) {
 
     vec3s_copy(m->statusForCamera->faceAngle, m->faceAngle);
 
-    if ((m->flags & MARIO_UNKNOWN_25) == 0) {
+    if (!(m->flags & MARIO_UNKNOWN_25)) {
         vec3f_copy(m->statusForCamera->pos, m->pos);
     }
 }
@@ -1584,23 +1772,21 @@ u32 update_and_return_cap_flags(struct MarioState *m) {
         if (m->capTimer == 0) {
             stop_cap_music();
 
-            m->flags &= ~(MARIO_VANISH_CAP | MARIO_METAL_CAP | MARIO_WING_CAP);
-            if ((m->flags & (MARIO_NORMAL_CAP | MARIO_VANISH_CAP | MARIO_METAL_CAP | MARIO_WING_CAP))
-                == 0) {
+            m->flags &= ~MARIO_SPECIAL_CAPS;
+            if (!(m->flags & MARIO_CAPS)) {
                 m->flags &= ~MARIO_CAP_ON_HEAD;
             }
         }
 
-        if (m->capTimer == 0x3C) {
+        if (m->capTimer == 60) {
             fadeout_cap_music();
         }
 
         // This code flickers the cap through a long binary string, increasing in how
         // common it flickers near the end.
-        if ((m->capTimer < 0x40) && ((1ULL << m->capTimer) & sCapFlickerFrames)) {
-            flags &= ~(MARIO_VANISH_CAP | MARIO_METAL_CAP | MARIO_WING_CAP);
-            if ((flags & (MARIO_NORMAL_CAP | MARIO_VANISH_CAP | MARIO_METAL_CAP | MARIO_WING_CAP))
-                == 0) {
+        if ((m->capTimer < 64) && ((1ULL << m->capTimer) & sCapFlickerFrames)) {
+            flags &= ~MARIO_SPECIAL_CAPS;
+            if (!(flags & MARIO_CAPS)) {
                 flags &= ~MARIO_CAP_ON_HEAD;
             }
         }
@@ -1628,13 +1814,11 @@ void mario_update_hitbox_and_cap_model(struct MarioState *m) {
         bodyState->modelState |= MODEL_STATE_METAL;
     }
 
-    if (m->invincTimer >= 3) {
-        //! (Pause buffered hitstun) Since the global timer increments while paused,
-        //  this can be paused through to give continual invisibility. This leads to
-        //  no interaction with objects.
-        if (gGlobalTimer & 1) {
-            gMarioState->marioObj->header.gfx.node.flags |= GRAPH_RENDER_INVISIBLE;
-        }
+    //! (Pause buffered hitstun) Since the global timer increments while paused,
+    //  this can be paused through to give continual invisibility. This leads to
+    //  no interaction with objects.
+    if ((m->invincTimer >= 3) && (gGlobalTimer & 1)) {
+        m->marioObj->header.gfx.node.flags |= GRAPH_RENDER_INVISIBLE;
     }
 
     if (flags & MARIO_CAP_IN_HAND) {
@@ -1660,7 +1844,9 @@ void mario_update_hitbox_and_cap_model(struct MarioState *m) {
         m->marioObj->hitboxHeight = 160.0f;
     }
 
-    if ((m->flags & MARIO_TELEPORTING) && (m->fadeWarpOpacity != 0xFF)) {
+    struct NetworkPlayer* np = &gNetworkPlayers[gMarioState->playerIndex];
+    u8 teleportFade = (m->flags & MARIO_TELEPORTING) || (gMarioState->playerIndex != 0 && np->fadeOpacity < 32);
+    if (teleportFade && (m->fadeWarpOpacity != 0xFF)) {
         bodyState->modelState &= ~0xFF;
         bodyState->modelState |= (0x100 | m->fadeWarpOpacity);
     }
@@ -1675,7 +1861,7 @@ static void debug_update_mario_cap(u16 button, s32 flags, u16 capTimer, u16 capM
     // (which is also what other debug functions do),
     // so likely debug behavior rather than unused behavior.
     if ((gPlayer1Controller->buttonDown & Z_TRIG) && (gPlayer1Controller->buttonPressed & button)
-        && ((gMarioState->flags & flags) == 0)) {
+        && !(gMarioState->flags & flags)) {
         gMarioState->flags |= (flags + MARIO_CAP_ON_HEAD);
 
         if (capTimer > gMarioState->capTimer) {
@@ -1686,20 +1872,56 @@ static void debug_update_mario_cap(u16 button, s32 flags, u16 capTimer, u16 capM
     }
 }
 
-#ifdef VERSION_SH
-void func_sh_8025574C(void) {
+void queue_particle_rumble(void) {
     if (gMarioState->particleFlags & PARTICLE_HORIZONTAL_STAR) {
-        queue_rumble_data(5, 80);
+        queue_rumble_data_mario(gMarioState, 5, 80);
     } else if (gMarioState->particleFlags & PARTICLE_VERTICAL_STAR) {
-        queue_rumble_data(5, 80);
+        queue_rumble_data_mario(gMarioState, 5, 80);
     } else if (gMarioState->particleFlags & PARTICLE_TRIANGLE) {
-        queue_rumble_data(5, 80);
+        queue_rumble_data_mario(gMarioState, 5, 80);
     }
-    if(gMarioState->heldObj && gMarioState->heldObj->behavior == segmented_to_virtual(bhvBobomb)) {
-        reset_rumble_timers();
+    if(gMarioState->heldObj && gMarioState->heldObj->behavior == segmented_to_virtual(smlua_override_behavior(bhvBobomb))) {
+        reset_rumble_timers(gMarioState);
     }
 }
+
+static u8 prevent_hang(u32 hangPreventionActions[], u8* hangPreventionIndex) {
+    // save the action sequence
+    hangPreventionActions[*hangPreventionIndex] = gMarioState->action;
+    *hangPreventionIndex = *hangPreventionIndex + 1;
+    if (*hangPreventionIndex < MAX_HANG_PREVENTION) { return FALSE; }
+
+    // only dump the log once
+    static u8 dumped = FALSE;
+    if (dumped) { return TRUE; }
+    dumped = TRUE;
+
+    // open the log
+    FILE* f = logfile_open(LFT_HANG);
+    if (f == NULL) { return TRUE; }
+
+    // complain to console
+    printf("#######################################\n");
+    printf("# HANG PREVENTED                      #\n");
+    printf("# Send the error log to the developer #\n");
+    printf("#######################################\n");
+
+    // save to log
+    fprintf(f, "(gMarioState->action: hang prevention begin)\n");
+    for (s32 i = 0; i < MAX_HANG_PREVENTION; i++) {
+        fprintf(f, "%08X\n", hangPreventionActions[i]);
+    }
+    fprintf(f, "(gMarioState->action: hang prevention end)\n");
+
+    logfile_close(LFT_HANG);
+
+    // force the crash in debug mode
+#ifdef DEBUG
+    SOFT_ASSERT_RETURN(hangPreventionIndex == 0, TRUE);
 #endif
+
+    return TRUE;
+}
 
 /**
  * Main function for executing Mario's behavior.
@@ -1707,22 +1929,132 @@ void func_sh_8025574C(void) {
 s32 execute_mario_action(UNUSED struct Object *o) {
     s32 inLoop = TRUE;
 
+    if (gMarioState->knockbackTimer > 0) {
+        gMarioState->knockbackTimer--;
+    }
+
+    // hide inactive players
+    struct NetworkPlayer *np = &gNetworkPlayers[gMarioState->playerIndex];
+    if (gMarioState->playerIndex != 0) {
+        bool levelAreaMismatch = ((gNetworkPlayerLocal == NULL)
+            || np->currCourseNum != gNetworkPlayerLocal->currCourseNum
+            || np->currActNum    != gNetworkPlayerLocal->currActNum
+            || np->currLevelNum  != gNetworkPlayerLocal->currLevelNum
+            || np->currAreaIndex != gNetworkPlayerLocal->currAreaIndex);
+
+        bool fadedOut = gNetworkAreaLoaded && (levelAreaMismatch && gMarioState->wasNetworkVisible && np->fadeOpacity == 0);
+        bool wasNeverVisible = gNetworkAreaLoaded && !gMarioState->wasNetworkVisible;
+
+        if (!gNetworkAreaLoaded || fadedOut || wasNeverVisible) {
+            gMarioState->marioObj->header.gfx.node.flags |= GRAPH_RENDER_INVISIBLE;
+            gMarioState->marioObj->oIntangibleTimer = -1;
+            mario_stop_riding_and_holding(gMarioState);
+
+            // drop their held object
+            if (gMarioState->heldObj != NULL) {
+                LOG_INFO("dropping held object");
+                u8 tmpPlayerIndex = gMarioState->playerIndex;
+                gMarioState->playerIndex = 0;
+                mario_drop_held_object(gMarioState);
+                gMarioState->playerIndex = tmpPlayerIndex;
+            }
+
+            // no longer held by an object
+            if (gMarioState->heldByObj != NULL) {
+                LOG_INFO("dropping heldby object");
+                gMarioState->heldByObj = NULL;
+            }
+
+            // no longer riding object
+            if (gMarioState->riddenObj != NULL) {
+                LOG_INFO("dropping ridden object");
+                u8 tmpPlayerIndex = gMarioState->playerIndex;
+                gMarioState->playerIndex = 0;
+                mario_stop_riding_object(gMarioState);
+                gMarioState->playerIndex = tmpPlayerIndex;
+            }
+
+            return 0;
+        }
+
+        if (levelAreaMismatch && gMarioState->wasNetworkVisible) {
+            if (np->fadeOpacity <= 2) {
+                np->fadeOpacity = 0;
+            } else {
+                np->fadeOpacity -= 2;
+            }
+            gMarioState->fadeWarpOpacity = np->fadeOpacity << 3;
+        } else if (np->fadeOpacity < 32) {
+            np->fadeOpacity += 2;
+            gMarioState->fadeWarpOpacity = np->fadeOpacity << 3;
+        }
+    }
+
+    if (Cheats.enabled) {
+        if (Cheats.godMode) { gMarioState->health = 0x880; }
+
+        if (Cheats.infiniteLives && gMarioState->numLives < 100) { gMarioState->numLives = 100; }
+
+        if (Cheats.superSpeed && gMarioState->controller->stickMag > 0.5f) { gMarioState->forwardVel += 100; }
+    }
+
     if (gMarioState->action) {
-        gMarioState->marioObj->header.gfx.node.flags &= ~GRAPH_RENDER_INVISIBLE;
+        if (gMarioState->action != ACT_BUBBLED) {
+            gMarioState->marioObj->header.gfx.node.flags &= ~GRAPH_RENDER_INVISIBLE;
+        }
         mario_reset_bodystate(gMarioState);
         update_mario_inputs(gMarioState);
         mario_handle_special_floors(gMarioState);
         mario_process_interactions(gMarioState);
+
+        // HACK: mute snoring even when we skip the waking up action
+        if (gMarioState->isSnoring && gMarioState->action != ACT_SLEEPING) {
+                stop_sound(get_character(gMarioState)->soundSnoring1, gMarioState->marioObj->header.gfx.cameraToObject);
+                stop_sound(get_character(gMarioState)->soundSnoring2, gMarioState->marioObj->header.gfx.cameraToObject);
+#ifndef VERSION_JP
+                stop_sound(get_character(gMarioState)->soundSnoring3, gMarioState->marioObj->header.gfx.cameraToObject);
+#endif
+                gMarioState->isSnoring = FALSE;
+        }
 
         // If Mario is OOB, stop executing actions.
         if (gMarioState->floor == NULL) {
             return 0;
         }
 
+        // don't update mario when in a cutscene
+        if (gMarioState->playerIndex == 0) {
+            extern s16 gDialogID;
+            if (gMarioState->freeze > 0) { gMarioState->freeze--; }
+            if (gMarioState->freeze < 2 && gDialogID != -1) { gMarioState->freeze = 2; }
+            if (gMarioState->freeze < 2 && sCurrPlayMode == PLAY_MODE_PAUSED) { gMarioState->freeze = 2; }
+        }
+
+        // drop held object if someone else is holding it
+        if (gMarioState->playerIndex == 0 && gMarioState->heldObj != NULL) {
+            u8 inCutscene = ((gMarioState->action & ACT_GROUP_MASK) != ACT_GROUP_CUTSCENE);
+            if (!inCutscene && gMarioState->heldObj->heldByPlayerIndex != 0) {
+                drop_and_set_mario_action(gMarioState, ACT_IDLE, 0);
+            }
+        }
+
+        u32 hangPreventionActions[MAX_HANG_PREVENTION];
+        u8 hangPreventionIndex = 0;
+
         // The function can loop through many action shifts in one frame,
         // which can lead to unexpected sub-frame behavior. Could potentially hang
         // if a loop of actions were found, but there has not been a situation found.
         while (inLoop) {
+            // don't update mario when in a cutscene
+            /*if (gMarioState->freeze > 0 && (gMarioState->action & ACT_GROUP_MASK) != ACT_GROUP_CUTSCENE) {
+                break;
+            }*/
+
+            // this block can get stuck in an infinite loop due to unexpected circumstances arising from networked players
+            if (prevent_hang(hangPreventionActions, &hangPreventionIndex)) {
+                break;
+            }
+
             switch (gMarioState->action & ACT_GROUP_MASK) {
                 case ACT_GROUP_STATIONARY:
                     inLoop = mario_execute_stationary_action(gMarioState);
@@ -1779,9 +2111,7 @@ s32 execute_mario_action(UNUSED struct Object *o) {
 
         play_infinite_stairs_music();
         gMarioState->marioObj->oInteractStatus = 0;
-#ifdef VERSION_SH
-        func_sh_8025574C();
-#endif
+        queue_particle_rumble();
 
         return gMarioState->particleFlags;
     }
@@ -1789,82 +2119,98 @@ s32 execute_mario_action(UNUSED struct Object *o) {
     return 0;
 }
 
+s32 force_idle_state(struct MarioState* m) {
+    u8 underWater = (m->pos[1] < ((f32)m->waterLevel));
+    return set_mario_action(m, underWater ? ACT_WATER_IDLE : ACT_IDLE, 0);
+}
+
 /**************************************************
  *                  INITIALIZATION                *
  **************************************************/
 
-void init_mario(void) {
-    Vec3s capPos;
-    struct Object *capObject;
+void init_single_mario(struct MarioState* m) {
 
+    u16 playerIndex = m->playerIndex;
+    struct SpawnInfo* spawnInfo = &gPlayerSpawnInfos[playerIndex];
     unused80339F10 = 0;
 
-    gMarioState->actionTimer = 0;
-    gMarioState->framesSinceA = 0xFF;
-    gMarioState->framesSinceB = 0xFF;
+    m->freeze = 0;
 
-    gMarioState->invincTimer = 0;
+    m->actionTimer = 0;
+    m->framesSinceA = 0xFF;
+    m->framesSinceB = 0xFF;
 
-    if (save_file_get_flags()
-        & (SAVE_FLAG_CAP_ON_GROUND | SAVE_FLAG_CAP_ON_KLEPTO | SAVE_FLAG_CAP_ON_UKIKI
-           | SAVE_FLAG_CAP_ON_MR_BLIZZARD)) {
-        gMarioState->flags = 0;
-    } else {
-        gMarioState->flags = (MARIO_CAP_ON_HEAD | MARIO_NORMAL_CAP);
+    m->invincTimer = 0;
+
+    // always put the cap on head
+    /*if (save_file_get_flags() & (SAVE_FLAG_CAP_ON_GROUND | SAVE_FLAG_CAP_ON_KLEPTO | SAVE_FLAG_CAP_ON_UKIKI | SAVE_FLAG_CAP_ON_MR_BLIZZARD)) {
+        m->flags = 0;
+    } else {*/
+        m->flags = (MARIO_CAP_ON_HEAD | MARIO_NORMAL_CAP);
+    //}
+
+    m->forwardVel = 0.0f;
+    m->squishTimer = 0;
+
+    m->hurtCounter = 0;
+    m->healCounter = 0;
+
+    m->capTimer = 0;
+    m->quicksandDepth = 0.0f;
+
+    m->heldObj = NULL;
+    m->heldByObj = NULL;
+    m->riddenObj = NULL;
+    m->usedObj = NULL;
+    m->bubbleObj = NULL;
+
+    m->waterLevel = find_water_level(spawnInfo->startPos[0], spawnInfo->startPos[2]);
+
+    m->area = gCurrentArea;
+    m->marioObj = gMarioObjects[m->playerIndex];
+    if (m->marioObj == NULL) { return; }
+    m->marioObj->header.gfx.animInfo.animID = -1;
+    vec3s_copy(m->faceAngle, spawnInfo->startAngle);
+    vec3s_set(m->angleVel, 0, 0, 0);
+    vec3s_to_vec3f(m->pos, spawnInfo->startPos);
+    vec3f_set(m->vel, 0, 0, 0);
+
+    if (m->marioObj != NULL) {
+        vec3f_set(m->marioObj->header.gfx.scale, 1.0f, 1.0f, 1.0f);
+        m->marioObj->header.gfx.node.flags |= GRAPH_RENDER_ACTIVE;
     }
 
-    gMarioState->forwardVel = 0.0f;
-    gMarioState->squishTimer = 0;
+    m->floorHeight = find_floor(m->pos[0], m->pos[1], m->pos[2], &m->floor);
 
-    gMarioState->hurtCounter = 0;
-    gMarioState->healCounter = 0;
-
-    gMarioState->capTimer = 0;
-    gMarioState->quicksandDepth = 0.0f;
-
-    gMarioState->heldObj = NULL;
-    gMarioState->riddenObj = NULL;
-    gMarioState->usedObj = NULL;
-
-    gMarioState->waterLevel =
-        find_water_level(gMarioSpawnInfo->startPos[0], gMarioSpawnInfo->startPos[2]);
-
-    gMarioState->area = gCurrentArea;
-    gMarioState->marioObj = gMarioObject;
-    gMarioState->marioObj->header.gfx.unk38.animID = -1;
-    vec3s_copy(gMarioState->faceAngle, gMarioSpawnInfo->startAngle);
-    vec3s_set(gMarioState->angleVel, 0, 0, 0);
-    vec3s_to_vec3f(gMarioState->pos, gMarioSpawnInfo->startPos);
-    vec3f_set(gMarioState->vel, 0, 0, 0);
-    gMarioState->floorHeight =
-        find_floor(gMarioState->pos[0], gMarioState->pos[1], gMarioState->pos[2], &gMarioState->floor);
-
-    if (gMarioState->pos[1] < gMarioState->floorHeight) {
-        gMarioState->pos[1] = gMarioState->floorHeight;
+    if (m->pos[1] < m->floorHeight) {
+        m->pos[1] = m->floorHeight;
     }
 
-    gMarioState->marioObj->header.gfx.pos[1] = gMarioState->pos[1];
+    m->marioObj->header.gfx.pos[1] = m->pos[1];
 
-    gMarioState->action =
-        (gMarioState->pos[1] <= (gMarioState->waterLevel - 100)) ? ACT_WATER_IDLE : ACT_IDLE;
+    m->action = (m->pos[1] <= (m->waterLevel - 100)) ? ACT_WATER_IDLE : ACT_IDLE;
 
-    mario_reset_bodystate(gMarioState);
-    update_mario_info_for_cam(gMarioState);
-    gMarioState->marioBodyState->punchState = 0;
+    mario_reset_bodystate(m);
+    update_mario_info_for_cam(m);
+    m->marioBodyState->punchState = 0;
 
-    gMarioState->marioObj->oPosX = gMarioState->pos[0];
-    gMarioState->marioObj->oPosY = gMarioState->pos[1];
-    gMarioState->marioObj->oPosZ = gMarioState->pos[2];
+    m->marioObj->oPosX = m->pos[0];
+    m->marioObj->oPosY = m->pos[1];
+    m->marioObj->oPosZ = m->pos[2];
 
-    gMarioState->marioObj->oMoveAnglePitch = gMarioState->faceAngle[0];
-    gMarioState->marioObj->oMoveAngleYaw = gMarioState->faceAngle[1];
-    gMarioState->marioObj->oMoveAngleRoll = gMarioState->faceAngle[2];
+    m->marioObj->oMoveAnglePitch = m->faceAngle[0];
+    m->marioObj->oMoveAngleYaw = m->faceAngle[1];
+    m->marioObj->oMoveAngleRoll = m->faceAngle[2];
 
-    vec3f_copy(gMarioState->marioObj->header.gfx.pos, gMarioState->pos);
-    vec3s_set(gMarioState->marioObj->header.gfx.angle, 0, gMarioState->faceAngle[1], 0);
+    m->marioObj->oIntangibleTimer = 0;
 
+    vec3f_copy(m->marioObj->header.gfx.pos, m->pos);
+    vec3s_set(m->marioObj->header.gfx.angle, 0, m->faceAngle[1], 0);
+
+    // cap will never be lying on the ground in coop
+    /* Vec3s capPos;
     if (save_file_get_cap_pos(capPos)) {
-        capObject = spawn_object(gMarioState->marioObj, MODEL_MARIOS_CAP, bhvNormalCap);
+        struct Object *capObject = spawn_object(m->marioObj, MODEL_MARIOS_CAP, bhvNormalCap);
 
         capObject->oPosX = capPos[0];
         capObject->oPosY = capPos[1];
@@ -1873,30 +2219,86 @@ void init_mario(void) {
         capObject->oForwardVelS32 = 0;
 
         capObject->oMoveAngleYaw = 0;
+    }*/
+
+    // force all other players to be invisible by default
+    if (playerIndex != 0) {
+        m->marioObj->header.gfx.node.flags |= GRAPH_RENDER_INVISIBLE;
+        m->wasNetworkVisible = false;
+        gNetworkPlayers[playerIndex].fadeOpacity = 0;
+    }
+
+    // set character model
+    u8 modelIndex = gNetworkPlayers[playerIndex].overrideModelIndex;
+    if (modelIndex >= CT_MAX) { modelIndex = 0; }
+    m->character = &gCharacters[modelIndex];
+    obj_set_model(m->marioObj, m->character->modelId);
+}
+
+void init_mario(void) {
+    for (s32 i = 0; i < MAX_PLAYERS; i++) {
+        gMarioStates[i].playerIndex = i;
+        init_single_mario(&gMarioStates[i]);
     }
 }
 
+static void init_mario_single_from_save_file(struct MarioState* m, u16 index) {
+    m->playerIndex = index;
+    m->flags = 0;
+    m->action = 0;
+    m->spawnInfo = &gPlayerSpawnInfos[index];
+    m->statusForCamera = &gPlayerCameraState[index];
+    m->marioBodyState = &gBodyStates[index];
+    m->controller = &gControllers[index];
+    m->animation = &D_80339D10[index];
+
+    m->numCoins = 0;
+    m->numStars = save_file_get_total_star_count(gCurrSaveFileNum - 1, COURSE_MIN - 1, COURSE_MAX - 1);
+    m->numKeys = 0;
+
+    m->numLives = 4;
+    m->health = 0x880;
+
+    m->prevNumStarsForDialog = m->numStars;
+    m->unkB0 = 0xBD;
+}
+
 void init_mario_from_save_file(void) {
-    gMarioState->unk00 = 0;
-    gMarioState->flags = 0;
-    gMarioState->action = 0;
-    gMarioState->spawnInfo = &gPlayerSpawnInfos[0];
-    gMarioState->statusForCamera = &gPlayerCameraState[0];
-    gMarioState->marioBodyState = &gBodyStates[0];
-    gMarioState->controller = &gControllers[0];
-    gMarioState->animation = &D_80339D10;
-
-    gMarioState->numCoins = 0;
-    gMarioState->numStars =
-        save_file_get_total_star_count(gCurrSaveFileNum - 1, COURSE_MIN - 1, COURSE_MAX - 1);
-    gMarioState->numKeys = 0;
-
-    gMarioState->numLives = 4;
-    gMarioState->health = 0x880;
-
-    gMarioState->prevNumStarsForDialog = gMarioState->numStars;
-    gMarioState->unkB0 = 0xBD;
-
+    for (s32 i = 0; i < MAX_PLAYERS; i++) {
+        init_mario_single_from_save_file(&gMarioStates[i], i);
+    }
     gHudDisplay.coins = 0;
     gHudDisplay.wedges = 8;
+}
+
+void set_mario_particle_flags(struct MarioState* m, u32 flags, u8 clear) {
+    if (m->playerIndex != 0) {
+        return;
+    }
+
+    if (clear) {
+        m->particleFlags &= ~flags;
+    } else {
+        m->particleFlags |= flags;
+    }
+}
+
+void mario_update_wall(struct MarioState* m, struct WallCollisionData* wcd) {
+    if (!m || !wcd) { return; }
+
+    m->wall = (wcd->numWalls > 0)
+        ? wcd->walls[wcd->numWalls - 1]
+        : NULL;
+
+    if (gLevelValues.fixCollisionBugs && wcd->normalCount > 0) {
+        vec3f_set(m->wallNormal,
+                  wcd->normalAddition[0] / wcd->normalCount,
+                  wcd->normalAddition[1] / wcd->normalCount,
+                  wcd->normalAddition[2] / wcd->normalCount);
+    } else if (m->wall) {
+        vec3f_set(m->wallNormal,
+                  m->wall->normal.x,
+                  m->wall->normal.y,
+                  m->wall->normal.z);
+    }
 }

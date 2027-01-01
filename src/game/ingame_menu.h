@@ -6,8 +6,7 @@
 #define ASCII_TO_DIALOG(asc)                                       \
     (((asc) >= '0' && (asc) <= '9') ? ((asc) - '0') :              \
      ((asc) >= 'A' && (asc) <= 'Z') ? ((asc) - 'A' + 0x0A) :       \
-     ((asc) >= 'a' && (asc) <= 'z') ? ((asc) - 'a' + 0x24) : 0x00)
-
+     ((asc) >= 'a' && (asc) <= 'z') ? ((asc) - 'a' + 0x24) : 0xF4)
 
 #define MENU_MTX_PUSH   1
 #define MENU_MTX_NOPUSH 2
@@ -21,7 +20,7 @@
 #define HUD_LUT_GLOBAL 2
 
 // For file select JP HUD difference
-#ifdef VERSION_JP
+#if defined(VERSION_JP) || defined(VERSION_SH)
 #define HUD_LUT_DIFF HUD_LUT_JPMENU
 #else
 #define HUD_LUT_DIFF HUD_LUT_GLOBAL
@@ -30,6 +29,10 @@
 #define RENDER_PAUSE_SCREEN       1
 #define RENDER_COURSE_DONE_SCREEN 2
 
+
+#if !defined(VERSION_JP) && !defined(VERSION_SH)
+extern u8 gDialogCharWidths[];
+#endif
 
 extern s8 gDialogCourseActNum;
 extern s8 gHudFlash;
@@ -112,11 +115,18 @@ extern s32 gDialogVariable;
 extern u16 gDialogTextAlpha;
 extern s16 gCutsceneMsgXOffset;
 extern s16 gCutsceneMsgYOffset;
-extern s8 gRedCoinsCollected;
 
 void create_dl_identity_matrix(void);
 void create_dl_translation_matrix(s8 pushOp, f32 x, f32 y, f32 z);
 void create_dl_ortho_matrix(void);
+void render_generic_char(u8 c);
+u8 str_ascii_char_to_dialog(char c);
+void str_ascii_to_dialog(const char* string, u8* dialog, u16 length);
+f32 get_generic_dialog_width(u8* dialog);
+f32 get_generic_ascii_string_width(const char* ascii);
+f32 get_generic_dialog_height(u8* dialog);
+f32 get_generic_ascii_string_height(const char* ascii);
+void print_generic_ascii_string(s16 x, s16 y, const char* ascii);
 void print_generic_string(s16 x, s16 y, const u8 *str);
 void print_hud_lut_string(s8 hudLUT, s16 x, s16 y, const u8 *str);
 void print_menu_generic_string(s16 x, s16 y, const u8 *str);
@@ -124,10 +134,10 @@ void handle_menu_scrolling(s8 scrollDirection, s8 *currentIndex, s8 minIndex, s8
 #if defined(VERSION_US) || defined(VERSION_EU)
 s16 get_str_x_pos_from_center(s16 centerPos, u8 *str, f32 scale);
 #endif
-#ifdef VERSION_JP
+#if defined(VERSION_JP) || defined(VERSION_SH)
 #define get_str_x_pos_from_center get_str_x_pos_from_center_scale
 #endif
-#if defined(VERSION_JP) || defined(VERSION_EU)
+#if defined(VERSION_JP) || defined(VERSION_EU) || defined(VERSION_SH)
 s16 get_str_x_pos_from_center_scale(s16 centerPos, u8 *str, f32 scale);
 #endif
 void print_hud_my_score_coins(s32 useCourseCoinScore, s8 fileNum, s8 courseNum, s16 x, s16 y);
@@ -148,5 +158,6 @@ void do_cutscene_handler(void);
 void render_hud_cannon_reticle(void);
 void reset_red_coins_collected(void);
 s16 render_menus_and_dialogs(void);
+void create_dl_scale_matrix(s8 pushOp, f32 x, f32 y, f32 z);
 
 #endif // INGAME_MENU_H
