@@ -5,9 +5,6 @@
 #include <ps2ip.h>
 #include <netman.h>
 #include <tcpip.h>
-#include <ps2lipc.h>
-#include <psxio_rpc.h>
-#include <fps2lib.h>
 #include <unistd.h>
 #include <errno.h>
 #define closesocket(fd) lwip_close(fd)
