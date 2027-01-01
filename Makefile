@@ -875,4 +875,4 @@ print-% : ; $(info $* is a $(flavor $*) variable set to [$($*)]) @true
 
 $(BUILD_DIR)/src/game/characters.o: $(SOUND_SAMPLE_TABLES)
 
-$(BUILD_DIR)/actors/custom0.o: $(TEXTURE_INC_FILES)
+$(BUILD_DIR)/actors/custom0.o: $(patsubst %.png,$(BUILD_DIR)/%.inc.c,$(wildcard actors/*/*.png))
