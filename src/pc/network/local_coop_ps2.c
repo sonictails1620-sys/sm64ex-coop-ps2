@@ -47,16 +47,16 @@ void ps2_coop_update_local_p2(void) {
 void ps2_coop_set_mode(enum Ps2CoopMode mode, const char *ip_addr) {
     gPs2CoopMode = mode;
     if (mode == PS2_COOP_SINGLE_SCREEN || mode == PS2_COOP_SPLIT_SCREEN) {
-        network_init(NT_SERVER, false);
+        network_init(NT_SERVER);
         ps2_coop_init_local_p2();
     } else if (mode == PS2_COOP_ETHERNET_HOST) {
         gPs2LocalP2Active = false;
-        network_init(NT_SERVER, false);
+        network_init(NT_SERVER);
     } else if (mode == PS2_COOP_ETHERNET_JOIN) {
         gPs2LocalP2Active = false;
         if (ip_addr != NULL) {
-            snprintf(configJoinIp, sizeof(configJoinIp), "%s", ip_addr);
+            snprintf(configJoinIp, 256, "%s", ip_addr);
         }
-        network_init(NT_CLIENT, false);
+        network_init(NT_CLIENT);
     }
 }
