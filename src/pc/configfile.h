@@ -1,3 +1,9 @@
+#ifndef WAPI_WIN_CENTERPOS
+#define WAPI_WIN_CENTERPOS 0
+#endif
+#ifndef VK_INVALID
+#define VK_INVALID 0xFFFF
+#endif
 #ifndef CONFIGFILE_H
 #define CONFIGFILE_H
 
