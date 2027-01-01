@@ -71,7 +71,7 @@ enum MenuButtonTypes {
     MENU_BUTTON_ERASE_MAX,
 
     // Sound Mode Menu (SOUND SELECT)
-    // This menu includes language settings on PAL
+    // This menu includes language settings on EU
     MENU_BUTTON_SOUND_MODE = MENU_BUTTON_ERASE_MAX,
     MENU_BUTTON_OPTION_MIN,
     MENU_BUTTON_STEREO = MENU_BUTTON_OPTION_MIN,
@@ -126,6 +126,9 @@ enum EraseMenuActionPhase {
 enum SoundModeMenuActionPhase {
     SOUND_MODE_PHASE_MAIN
 };
+
+extern f32 sCursorPos[2];
+extern s8 sSelectedFileNum;
 
 void beh_yellow_background_menu_init(void);
 void beh_yellow_background_menu_loop(void);

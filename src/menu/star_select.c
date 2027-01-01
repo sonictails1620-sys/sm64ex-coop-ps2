@@ -1,4 +1,6 @@
+#include <stdio.h>
 #include <PR/ultratypes.h>
+#include <PR/gbi.h>
 
 #include "audio/external.h"
 #include "behavior_data.h"
@@ -15,10 +17,14 @@
 #include "game/save_file.h"
 #include "game/segment2.h"
 #include "game/segment7.h"
+#include "game/rumble_init.h"
 #include "sm64.h"
 #include "star_select.h"
 #include "text_strings.h"
 #include "prevent_bss_reordering.h"
+#include "pc/network/network.h"
+#include "engine/math_util.h"
+#include "game/print.h"
 
 /**
  * @file star_select.c
@@ -31,7 +37,8 @@
 static struct Object *sStarSelectorModels[8];
 
 // The act the course is loaded as, affects whether some objects spawn.
-static s8 sLoadedActNum;
+s8 sLoadedActNum;
+s8 sReceivedLoadedActNum = 0;
 
 // Number of obtained stars, excluding the coin star.
 static u8 sObtainedStars;
@@ -43,11 +50,11 @@ static s8 sVisibleStars;
 static u8 sInitSelectedActNum;
 
 // Index value of the act selected in the act menu.
-static s8 sSelectedActIndex = 0;
+s8 sSelectedActIndex = 0;
 
 // Index value of the star that is selectable in the act menu.
 // Excluding the next star, it doesn't count other transparent stars.
-static s8 sSelectableStarIndex = 0;
+s8 sSelectableStarIndex = 0;
 
 // Act Selector menu timer that keeps counting until you choose an act.
 static s32 sActSelectorMenuTimer = 0;
@@ -93,6 +100,7 @@ void render_100_coin_star(u8 stars) {
         // If the 100 coin star has been collected, create a new star selector next to the coin score.
         sStarSelectorModels[6] = spawn_object_abs_with_rot(gCurrentObject, 0, MODEL_STAR,
                                                         bhvActSelectorStarType, 370, 24, -300, 0, 0, 0);
+        if (sStarSelectorModels[6] == NULL) { return; }
         sStarSelectorModels[6]->oStarSelectorSize = 0.8;
         sStarSelectorModels[6]->oStarSelectorType = STAR_SELECTOR_100_COINS;
     }
@@ -105,8 +113,10 @@ void render_100_coin_star(u8 stars) {
  * checks of what star should be next in sInitSelectedActNum.
  */
 void bhv_act_selector_init(void) {
+    if (gCurrCourseNum == 0) { return; }
+
     s16 i = 0;
-    s32 selectorModelIDs[10];
+    s32 selectorModelIDs[10] = { 0 };
     u8 stars = save_file_get_star_flags(gCurrSaveFileNum - 1, gCurrCourseNum - 1);
 
     sVisibleStars = 0;
@@ -150,6 +160,7 @@ void bhv_act_selector_init(void) {
         sStarSelectorModels[i] =
             spawn_object_abs_with_rot(gCurrentObject, 0, selectorModelIDs[i], bhvActSelectorStarType,
                                       75 + sVisibleStars * -75 + i * 152, 248, -300, 0, 0, 0);
+        if (sStarSelectorModels[i] == NULL) { continue; }
         sStarSelectorModels[i]->oStarSelectorSize = 1.0f;
     }
 
@@ -172,7 +183,9 @@ void bhv_act_selector_loop(void) {
         // Sometimes, stars are not selectable even if they appear on the screen.
         // This code filters selectable and non-selectable stars.
         sSelectedActIndex = 0;
+
         handle_menu_scrolling(MENU_SCROLL_HORIZONTAL, &sSelectableStarIndex, 0, sObtainedStars);
+
         starIndexCounter = sSelectableStarIndex;
         for (i = 0; i < sVisibleStars; i++) {
             // Can the star be selected (is it either already completed or the first non-completed mission)
@@ -247,7 +260,7 @@ void print_course_number(void) {
     gSPDisplayList(gDisplayListHead++, dl_rgba16_text_end);
 }
 
-#if defined(VERSION_JP) || defined(VERSION_SH)
+#ifdef VERSION_JP
 #define ACT_NAME_X 158
 #else
 #define ACT_NAME_X 163
@@ -320,20 +333,19 @@ void print_act_selector_strings(void) {
 #endif
     }
 
+    if (currLevelName != NULL) {
 #ifdef VERSION_EU
-    print_generic_string(get_str_x_pos_from_center(160, currLevelName + 3, 10.0f), 33, currLevelName + 3);
-#elif defined(VERSION_SH)
-    lvlNameX = get_str_x_pos_from_center_scale(160, currLevelName + 3, 10.0f);
-    print_generic_string(lvlNameX, 33, currLevelName + 3);
+        print_generic_string(get_str_x_pos_from_center(160, currLevelName + 3, 10.0f), 33, currLevelName + 3);
 #else
-    lvlNameX = get_str_x_pos_from_center(160, currLevelName + 3, 10.0f);
-    print_generic_string(lvlNameX, 33, currLevelName + 3);
+        lvlNameX = get_str_x_pos_from_center(160, currLevelName + 3, 10.0f);
+        print_generic_string(lvlNameX, 33, currLevelName + 3);
 #endif
+    }
 
     gSPDisplayList(gDisplayListHead++, dl_ia_text_end);
 
 #ifdef VERSION_EU
-    print_course_number((u32)language);
+    print_course_number(language);
 #else
     print_course_number();
 #endif
@@ -346,9 +358,6 @@ void print_act_selector_strings(void) {
 
 #ifdef VERSION_EU
         print_menu_generic_string(get_str_x_pos_from_center(ACT_NAME_X, selectedActName, 8.0f), 81, selectedActName);
-#elif defined(VERSION_SH)
-        actNameX = get_str_x_pos_from_center_scale(ACT_NAME_X, selectedActName, 8.0f);
-        print_menu_generic_string(actNameX, 81, selectedActName);
 #else
         actNameX = get_str_x_pos_from_center(ACT_NAME_X, selectedActName, 8.0f);
         print_menu_generic_string(actNameX, 81, selectedActName);
@@ -358,11 +367,61 @@ void print_act_selector_strings(void) {
     // Print the numbers above each star.
     for (i = 1; i <= sVisibleStars; i++) {
         starNumbers[0] = i;
+        s16 x = 0;
 #ifdef VERSION_EU
-        print_menu_generic_string(143 - sVisibleStars * 15 + i * 30 , 38, starNumbers);
+        x = 143 - sVisibleStars * 15 + i * 30;
+        print_menu_generic_string(x, 38, starNumbers);
 #else
-        print_menu_generic_string(i * 34 - sVisibleStars * 17 + 139, 38, starNumbers);
+        x = 139 - sVisibleStars * 17 + i * 34;
+        print_menu_generic_string(x, 38, starNumbers);
 #endif
+        // display player HUD head if they're in that act
+        for (int j = 0; j < MAX_PLAYERS; j++) {
+            struct NetworkPlayer* np = &gNetworkPlayers[j];
+            if (np == NULL || !np->connected) { continue; }
+            if (np->currCourseNum != gCurrCourseNum) { continue; }
+            if (np->currActNum != i) { continue; }
+
+            char* displayHead = (gMarioStates[j].character) ? &gMarioStates[j].character->hudHead : ",";
+            print_text(x - 4, 207, displayHead); // 'Mario Head' glyph
+            break;
+        }
+    }
+
+    // print the number of players in the selected act
+    if (sVisibleStars > 0) {
+        u8 playersInAct = 0;
+        for (int j = 0; j < MAX_PLAYERS; j++) {
+            struct NetworkPlayer* np = &gNetworkPlayers[j];
+            if (np == NULL || !np->connected) { continue; }
+            if (np->currCourseNum != gCurrCourseNum) { continue; }
+            if (np->currActNum != sSelectedActIndex + 1) { continue; }
+            playersInAct++;
+        }
+
+        if (playersInAct > 0) {
+            char message[16] = { 0 };
+            if (playersInAct == 1) {
+                if (snprintf(message, 16, "     join      ") < 0) {
+                    // do nothing
+                }
+            } else {
+                if (snprintf(message, 16, "%d players", playersInAct) < 0) {
+                    // do nothing
+                }
+            }
+
+            gSPDisplayList(gDisplayListHead++, dl_ia_text_begin);
+            f32 textWidth = get_generic_ascii_string_width(message);
+
+            f32 xPos = (sSelectedActIndex + 1) * 34 - sVisibleStars * 17 + 139 - (textWidth / 2.0f) + 4;
+            f32 yPos = 224;
+
+            gDPSetEnvColor(gDisplayListHead++, 100, 100, 100, 255);
+            print_generic_ascii_string(xPos, yPos, message);
+
+            gSPDisplayList(gDisplayListHead++, dl_ia_text_end);
+        }
     }
 
     gSPDisplayList(gDisplayListHead++, dl_menu_ia8_text_end);
@@ -394,10 +453,8 @@ s32 lvl_init_act_selector_values_and_stars(UNUSED s32 arg, UNUSED s32 unused) {
     sInitSelectedActNum = 0;
     sVisibleStars = 0;
     sActSelectorMenuTimer = 0;
-#ifdef NO_SEGMENTED_MEMORY
     sSelectedActIndex = 0;
     sSelectableStarIndex = 0;
-#endif
     sObtainedStars = save_file_get_course_star_count(gCurrSaveFileNum - 1, gCurrCourseNum - 1);
 
     // Don't count 100 coin star
@@ -419,27 +476,44 @@ s32 lvl_update_obj_and_load_act_button_actions(UNUSED s32 arg, UNUSED s32 unused
     if (sActSelectorMenuTimer >= 11) {
         // If any of these buttons are pressed, play sound and go to course act
 #ifndef VERSION_EU
-        if ((gPlayer3Controller->buttonPressed & A_BUTTON)
-         || (gPlayer3Controller->buttonPressed & START_BUTTON)
-         || (gPlayer3Controller->buttonPressed & B_BUTTON)) {
+        if ((gPlayer1Controller->buttonPressed & A_BUTTON)
+         || (gPlayer1Controller->buttonPressed & START_BUTTON)
+         || (gPlayer1Controller->buttonPressed & B_BUTTON)) {
 #else
-        if ((gPlayer3Controller->buttonPressed & (A_BUTTON | START_BUTTON | B_BUTTON | Z_TRIG))) {
+        if ((gPlayer1Controller->buttonPressed & (A_BUTTON | START_BUTTON | B_BUTTON | Z_TRIG))) {
 #endif
-#if defined(VERSION_JP) || defined(VERSION_SH)
-            play_sound(SOUND_MENU_STAR_SOUND, gDefaultSoundArgs);
-#else
-            play_sound(SOUND_MENU_STAR_SOUND_LETS_A_GO, gDefaultSoundArgs);
-#endif
-            if (sInitSelectedActNum >= sSelectedActIndex + 1) {
-                sLoadedActNum = sSelectedActIndex + 1;
-            } else {
-                sLoadedActNum = sInitSelectedActNum;
-            }
-            gDialogCourseActNum = sSelectedActIndex + 1;
+            star_select_finish_selection();
         }
+    }
+
+    // apply the received act num
+    if (sReceivedLoadedActNum != 0) {
+        sLoadedActNum = sReceivedLoadedActNum;
+        sReceivedLoadedActNum = 0;
     }
 
     area_update_objects();
     sActSelectorMenuTimer++;
     return sLoadedActNum;
+}
+
+void star_select_finish_selection(void) {
+#if defined(VERSION_JP)
+    play_sound(SOUND_MENU_STAR_SOUND, gGlobalSoundSource);
+#else
+    if (gMarioState->marioObj) vec3f_copy(gMarioState->marioObj->header.gfx.cameraToObject, gGlobalSoundSource);
+    play_character_sound(gMarioState, CHAR_SOUND_LETS_A_GO);
+    play_sound(SOUND_MENU_STAR_SOUND, gGlobalSoundSource);
+#endif
+#ifdef VERSION_SH
+    queue_rumble_data(60, 70);
+    func_sh_8024C89C(1);
+#endif
+    if (sInitSelectedActNum >= sSelectedActIndex + 1) {
+        sLoadedActNum = sSelectedActIndex + 1;
+    } else {
+        sLoadedActNum = sInitSelectedActNum;
+    }
+    gDialogCourseActNum = sSelectedActIndex + 1;
+    gCurrActStarNum = gDialogCourseActNum;
 }
