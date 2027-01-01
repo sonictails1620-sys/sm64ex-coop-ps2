@@ -4,9 +4,9 @@ CFLAGS := -I . -Wall -Wextra -Wno-unused-parameter -Wno-error=implicit-function-
 LDFLAGS := -lm
 PROGRAMS := n64graphics n64graphics_ci mio0 n64cksum textconv patch_libultra_math aifc_decode aiff_extract_codebook vadpcm_enc tabledesign extract_data_for_mio skyconv
 
-# if armips is not found on the system, build it in tools
-ifeq (, $(shell which armips 2> /dev/null))
-CXX_PROGRAMS += armips
+# if  is not found on the system, build it in tools
+ifeq (, $(shell which  2> /dev/null))
+CXX_PROGRAMS += 
 endif
 
 ifeq ($(OS),Windows_NT)
@@ -15,7 +15,7 @@ endif
 
 default: all
 
-armips: armips.cpp
+: .cpp
 	$(CXX) $(CXXFLAGS) -fno-exceptions -fno-rtti -pipe -std=c++11 $^ -o $@ -lpthread $(ARMIPS_FLAGS)
 
 n64graphics_SOURCES := n64graphics.c utils.c
