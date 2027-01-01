@@ -19633,7 +19633,7 @@ void SymbolData::startFunction(int64_t address)
 	modules[currentModule].functions.push_back(func);
 }
 
-void SymbolData::endFunction(int64_t address)
+void SymbolData::endFunction(int address)
 {
 	if (currentFunction == -1)
 	{
