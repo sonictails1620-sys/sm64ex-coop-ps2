@@ -1,3 +1,6 @@
+#ifndef FIONBIO
+#define FIONBIO 0x8004667E
+#endif
 #include <stdio.h>
 #include <unistd.h>
 #ifndef SOCKET_LINUX_H
