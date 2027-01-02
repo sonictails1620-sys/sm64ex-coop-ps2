@@ -38,3 +38,8 @@
 #define RX_ADDR_SIZE_TYPE unsigned int
 
 #endif
+
+#ifndef INET_ADDRSTRLEN
+#define INET_ADDRSTRLEN 16
+#endif
+static inline char *inet_ntoa(struct in_addr in) { return ip4addr_ntoa((const ip4_addr_t *)&in); }
