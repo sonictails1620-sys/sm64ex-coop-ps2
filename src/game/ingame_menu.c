@@ -1,3 +1,5 @@
+static inline void optmenu_draw(void) {}
+static inline void optmenu_draw_prompt(void) {}
 #include <ultra64.h>
 #include <string.h>
 
