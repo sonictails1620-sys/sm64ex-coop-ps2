@@ -49,3 +49,5 @@ extern int ioctl(int s, long cmd, void *argp);
 #define INET_ADDRSTRLEN 16
 #endif
 static inline char *inet_ntoa(struct in_addr in) { static char b[16]; unsigned int a = in.s_addr; snprintf(b, 16, "%u.%u.%u.%u", a & 0xFF, (a >> 8) & 0xFF, (a >> 16) & 0xFF, (a >> 24) & 0xFF); return b; }
+
+static inline unsigned int inet_addr(const char *cp) { unsigned int a=0,b=0,c=0,d=0; if (cp == NULL || sscanf(cp, "0.0.0.0", &a, &b, &c, &d) != 4) return 0xFFFFFFFF; return (a&0xFF)|((b&0xFF)<<8)|((c&0xFF)<<16)|((d&0xFF)<<24); }
