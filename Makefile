@@ -873,7 +873,7 @@ MAKEFLAGS += --no-builtin-rules
 
 print-% : ; $(info $* is a $(flavor $*) variable set to [$($*)]) @true
 
-$(BUILD_DIR)/src/game/characters.o: $(SOUND_SAMPLE_TABLES)
+$(BUILD_DIR)/src/game/characters.o: $(patsubst %.aiff,$(BUILD_DIR)/%.table.inc.c,$(wildcard sound/samples/*/*.aiff))
 
 $(BUILD_DIR)/actors/custom0.o: $(patsubst %.png,$(BUILD_DIR)/%.inc.c,$(wildcard actors/*/*.png))
 
