@@ -1,3 +1,4 @@
+extern int ioctl(int s, long cmd, void *argp);
 #include <sys/ioctl.h>
 #ifndef FIONBIO
 #define FIONBIO 0x8004667E
