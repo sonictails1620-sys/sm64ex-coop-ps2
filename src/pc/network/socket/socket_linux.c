@@ -12,7 +12,7 @@ SOCKET socket_initialize(void) {
     }
 
     // set non-blocking mode
-    int rc = fcntl(sock, F_SETFL, fcntl(sock, F_GETFL, 0) | O_NONBLOCK);
+    int on = 1; int rc = lwip_ioctl(sock, FIONBIO, &on);
     if (rc == (int)INVALID_SOCKET) {
         LOG_ERROR("fcntl failed with error: %d", rc);
         return INVALID_SOCKET;
