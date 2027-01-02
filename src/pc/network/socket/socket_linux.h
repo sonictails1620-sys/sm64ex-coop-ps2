@@ -42,4 +42,4 @@
 #ifndef INET_ADDRSTRLEN
 #define INET_ADDRSTRLEN 16
 #endif
-static inline char *inet_ntoa(struct in_addr in) { return ip4addr_ntoa((const ip4_addr_t *)&in); }
+static inline char *inet_ntoa(struct in_addr in) { return ipaddr_ntoa((const ip_addr_t *)&in); }
