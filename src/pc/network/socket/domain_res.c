@@ -31,7 +31,7 @@ void domain_resolution(void) {
     if (remoteHost->h_addrtype == AF_INET) {
         while (remoteHost->h_addr_list[i] != 0) {
             addr.s_addr = *(u_long *) remoteHost->h_addr_list[i++];
-            domainname = ipaddr_ntoa((const ip_addr_t *)inet_ntoa(addr)addr);
+    domainname = inet_ntoa(*(struct in_addr *)&addr);
             snprintf(configJoinIp, MAX_CONFIG_STRING, "%s", domainname);
         }
     }
