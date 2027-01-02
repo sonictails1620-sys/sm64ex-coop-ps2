@@ -18,7 +18,7 @@ char* get_version(void) {
     return sVersionString;
 }
 
-static size_t write(void *ptr, size_t size, size_t nmemb, struct string *s) {
+static size_t curl_write_cb(void *ptr, size_t size, size_t nmemb, struct string *s) {
     size_t new_len = s->len + size * nmemb;
     s->ptr = realloc(s->ptr, new_len + 1);
     if (s->ptr == NULL) {
@@ -50,7 +50,7 @@ void check_for_updates(void) {
         curl_easy_setopt(
             curl, CURLOPT_URL,
             "https://raw.githubusercontent.com/djoslin0/sm64ex-coop/coop/src/pc/network/version.h");
-        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write);
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &s);
 
         response = curl_easy_perform(curl);
